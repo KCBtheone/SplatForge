@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "splatforge"
-version = "0.0.1a2"
+version = "0.0.1a3"
 description = "An operator-first research prototype for geometry-oriented Gaussian Splatting"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -24,8 +24,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8.0", "numpy>=1.24", "scipy>=1.10", "Pillow>=10"]
+test = ["pytest>=8.0", "numpy>=1.24", "scipy>=1.10", "Pillow>=10", "plyfile>=1.0"]
 studio = ["numpy>=1.24", "scipy>=1.10", "Pillow>=10"]
+ambisur-tnt = ["plyfile>=1.0"]
 mesh = ["open3d>=0.18"]
 geometry = ["numpy>=1.24", "scipy>=1.10"]
 geometry-cuda12 = ["numpy>=1.24", "scipy>=1.10", "cupy-cuda12x>=14", "nvidia-cuda-runtime-cu12"]
@@ -34,7 +35,7 @@ gsplat-radegs = ["gsplat @ git+https://github.com/Mollylulu/gsplat_radegs.git@23
 [project.urls]
 Repository = "https://github.com/KCBtheone/SplatForge"
 Issues = "https://github.com/KCBtheone/SplatForge/issues"
-Documentation = "https://github.com/KCBtheone/SplatForge/blob/main/docs/studio/PUBLIC_GUIDE.md"
+Documentation = "https://github.com/KCBtheone/SplatForge/blob/v0.0.1a3/docs/studio/PUBLIC_GUIDE.md"
 
 [project.scripts]
 splatforge = "splatforge.studio.cli:main"

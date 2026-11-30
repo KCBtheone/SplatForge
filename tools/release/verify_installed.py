@@ -79,10 +79,13 @@ def main():
         run(name, "--help")
     methods = json.loads(run("splatforge", "methods", "--json"))
     names = sorted(row["name"] for row in methods)
-    if names != ["ambisur", "gof", "milo", "pgsr", "radegs", "unbiased-surfel", "vcrgaus"]:
+    if names != ["ambisur", "ambisur-tnt", "gof", "milo", "pgsr", "radegs", "unbiased-surfel", "vcrgaus"]:
         raise RuntimeError("Unexpected preview method registry")
     backends = {row["name"]: row["default_backend"] for row in methods}
-    for method, backend in (("vcrgaus", "vcr-native"), ("pgsr", "gsplat-pgsr"), ("unbiased-surfel", "unbiased-native")):
+    for method, backend in (
+        ("ambisur-tnt", "triton"), ("vcrgaus", "vcr-native"),
+        ("pgsr", "gsplat-pgsr"), ("unbiased-surfel", "unbiased-native"),
+    ):
         if backends[method] != backend:
             raise RuntimeError(f"{method} preset must use {backend}")
     data, output = work / "data", work / "run"

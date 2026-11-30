@@ -4,7 +4,7 @@ SplatForge provides geometry, rendering, and optimization operators for
 Gaussian Splatting. Studio uses them in a shared workflow for training,
 evaluation, and surface extraction.
 
-The `0.0.1a2` source preview includes experimental method recipes. Interfaces
+The `0.0.1a3` source preview includes experimental method recipes. Interfaces
 are still evolving.
 
 ## What we are building
@@ -40,8 +40,8 @@ See the [roadmap](docs/ROADMAP.md) for what each stage is intended to deliver.
 
 ## Explore the code
 
-Studio includes experimental RaDe-GS, AmbiSuR, GOF, MILo, VCR-GauS, PGSR,
-and Unbiased Surfel recipes.
+Studio includes experimental RaDe-GS, AmbiSuR, AmbiSuR TNT, GOF, MILo,
+VCR-GauS, PGSR, and Unbiased Surfel recipes.
 
 | Source | Start here |
 | --- | --- |
@@ -56,8 +56,10 @@ and Unbiased Surfel recipes.
 | [Tests](tests/) | Operator behavior, gradients, component integration, and synthetic workflows |
 
 RaDe-GS optionally integrates a pinned gsplat port. AmbiSuR and GOF use
-paper-derived Torch operators. MILo uses reference implementations for mesh
-topology and rasterization. See the [Studio guide](docs/studio/PUBLIC_GUIDE.md)
+paper-derived Torch operators. AmbiSuR TNT uses an independent Triton renderer
+and scene-specific Tanks and Temples settings. MILo uses reference
+implementations for mesh topology and rasterization. See the
+[Studio guide](docs/studio/PUBLIC_GUIDE.md)
 and [dependency notes](THIRD_PARTY.md) for the requirements of each recipe.
 
 ## Try an operator
@@ -118,7 +120,7 @@ workflows. Paper benchmark parity, real-scene quality acceptance, and arbitrary
 cross-method compatibility are not established by those checks. Accelerated
 backends require their own numerical and performance validation.
 
-The [source preview](https://github.com/KCBtheone/SplatForge/releases/tag/v0.0.1a2)
+The [source preview](https://github.com/KCBtheone/SplatForge/releases/tag/v0.0.1a3)
 provides the source tree, Python source distribution, and installable wheel.
 
 ## Documentation and development
@@ -127,7 +129,7 @@ provides the source tree, Python source distribution, and installable wheel.
 - [Studio architecture](docs/adr/0004-modular-surface-studio.md).
 - [Roadmap](docs/ROADMAP.md): feasibility work, the first operator library, and later expansion.
 - [Source and dependency notes](THIRD_PARTY.md).
-- [Preview release notes](docs/releases/0.0.1a2.md).
+- [Preview release notes](docs/releases/0.0.1a3.md).
 - [Preparing a public preview](docs/releases/README.md).
 - [Contributing](CONTRIBUTING.md).
 
@@ -140,7 +142,7 @@ python tools/quality/run_phase0_checks.py
 
 The Phase 0 checks cover the feasibility-stage implementation. CUDA backends
 require separate environment and GPU validation. The release notes describe
-verification for the tagged `v0.0.1a2` release.
+verification for the tagged `v0.0.1a3` release.
 
 ## License
 
