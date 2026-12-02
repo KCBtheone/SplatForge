@@ -1,37 +1,19 @@
 # SplatForge
 
-**Reusable operators and a modular framework for Gaussian Splatting and 3D reconstruction research.**
+SplatForge provides geometry, rendering, and optimization operators for
+Gaussian Splatting. Studio uses them in a shared workflow for training,
+evaluation, and surface extraction.
 
-*Reproduce. Decompose. Recombine.*
+[Download SplatForge 0.0.1a3](https://github.com/KCBtheone/SplatForge/releases/tag/v0.0.1a3).
+The release includes a Python wheel and source distribution. See the
+[Studio guide](docs/studio/PUBLIC_GUIDE.md) for method presets and inputs, and the
+[CUDA setup guide](docs/releases/pgsr-preview.md) for PGSR and Unbiased Surfel.
 
-SplatForge is building a common toolbox for developing reconstruction methods.
-We start with geometry-oriented Gaussian Splatting: turn the geometry,
-rendering, and optimization components behind individual methods into
-operators that researchers can inspect, test, and reuse.
-
-The goal is to take an idea from one paper, bring it into another method, and
-evaluate the change within the same research workflow. As the foundations
-develop, we plan to extend the toolbox to more GS methods, multi-view stereo,
-and geometry processing.
-
-**Current stage: early prototype (`0.0.1a1`).** This repository is the first
-public code preview of that direction. Interfaces are still evolving.
-
-## Why build this?
-
-Moving a depth constraint, densification rule, or surface extraction idea into
-a new method can require changes across its renderer, representation, trainer,
-and evaluation code. SplatForge aims to give those components explicit
-boundaries so that an experiment can focus on the idea being tested.
-
-Three goals guide the project:
-
-- **Reproduce:** exercise selected methods in a shared workflow and understand
-  their numerical behavior.
-- **Decompose:** expose useful components as operators with documented tensor
-  semantics and gradients.
-- **Recombine:** make it easier to replace components and test new combinations
-  across methods. Broad compatibility is a development goal.
+Studio provides a common workflow for configuring methods, training, resuming
+from checkpoints, and exporting meshes. The preview includes PGSR, Unbiased
+Surfel, GOF, VCR-GauS, AmbiSuR TNT, AmbiSuR, RaDe-GS, and MILo.
+GOF currently runs noticeably slower than the original implementation, and
+speed improvements are in progress.
 
 ## What we are building
 
@@ -40,14 +22,6 @@ Three goals guide the project:
 | **Operator library** | Reusable geometry, rendering, matching, and optimization building blocks with explicit contracts and independently testable implementations |
 | **Research framework** | Shared scene loading, training, checkpoints, evaluation, visualization, and geometry export for exercising those building blocks |
 | **Method recipes** | Concrete combinations of representations, renderers, losses, and training schedules that test and inform the abstractions |
-
-```mermaid
-flowchart TB
-    Methods["GS method recipes"] --> Framework["Shared reconstruction framework"]
-    Framework --> Operators["Reusable operators"]
-    Operators --> Providers["PyTorch and optional CUDA implementations"]
-    Future["Planned: more GS, MVS, geometry processing"] -.-> Framework
-```
 
 The longer-term ambition is a reconstruction toolbox where a new method can
 reuse existing infrastructure and contribute useful components back to the
@@ -64,26 +38,200 @@ library. Geometry GS is the starting point for building and testing it.
 These are development goals. The current prototype is the starting point.
 See the [roadmap](docs/ROADMAP.md) for what each stage is intended to deliver.
 
-## Explore the code
+## Framework architecture
 
-The current source includes three experimental Studio recipes and an
-independent companion containing Unbiased Surfel and PGSR-style auxiliaries.
+SplatForge is a composable framework for geometry reconstruction. Method
+recipes define the algorithm, a stage pipeline drives execution, and scene
+representations carry state across stages. The recipe examples in the diagram
+show the range of methods the design is intended to express.
+
+[![SplatForge framework architecture](https://github.com/KCBtheone/SplatForge/releases/download/v0.0.1a2/splatforge-framework-architecture.png)](https://github.com/KCBtheone/SplatForge/releases/download/v0.0.1a2/splatforge-framework-architecture.png)
+
+<details>
+<summary>Mermaid source</summary>
+
+```mermaid
+flowchart TB
+    EXP["Experiment / Configuration"] --> METHOD["Method Recipe"]
+    METHOD --> PIPE["Stage Pipeline"]
+
+    subgraph EXEC["Execution"]
+        STAGE["Active Stage"] --> STEP["Stage Process / Step"]
+        STEP --> EVENTS["Periodic / Conditional Events"]
+        EVENTS --> STAGE
+        STAGE -->|"transition"| NEXT["Next Stage"]
+        NEXT --> STAGE
+    end
+
+    PIPE --> STAGE
+
+    subgraph COMPONENTS["Reusable Components"]
+        direction TB
+        REP["Scene Representation"]
+        RENDER["Rendering"]
+        QUANTITY["Rendered / Geometric Quantities"]
+        OBJ["Objectives / Loss"]
+        OPT["Optimization"]
+        UPDATE["Representation Update"]
+        GEO["Geometry Extraction / Processing"]
+        REP --> RENDER
+        RENDER --> QUANTITY
+        QUANTITY --> OBJ
+        REP --> OBJ
+        OBJ --> OPT
+        OPT --> REP
+        REP --> UPDATE
+        UPDATE --> REP
+        REP --> GEO
+        QUANTITY --> GEO
+        GEO --> REP
+    end
+
+    STEP --> COMPONENTS
+
+    subgraph REPRESENTATIONS["Representations"]
+        direction LR
+        G3D["3D Gaussian"]
+        G2D["2D Gaussian / Surfel"]
+        QUAD["Quadric"]
+        VOX["Sparse Voxel"]
+        TRI["Triangle"]
+        MESH["Mesh"]
+        FIELD["Field"]
+        ATTR["Attached Attributes<br/>Normal / Feature / Confidence / etc."]
+    end
+
+    REP --> REPRESENTATIONS
+    G3D -.->|"derive / bind / constrain"| MESH
+    G3D -.->|"derive"| FIELD
+    G2D -.->|"convert / reconstruct"| MESH
+    VOX -.->|"extract"| MESH
+    TRI -.->|"connect / convert"| MESH
+    ATTR -.-> G3D
+    ATTR -.-> G2D
+    ATTR -.-> QUAD
+    ATTR -.-> VOX
+    ATTR -.-> TRI
+    ATTR -.-> MESH
+
+    subgraph INPUTS["Observations / Priors"]
+        IMG["Images"]
+        CAM["Cameras"]
+        DEPTHGT["Depth"]
+        NORMALGT["Normals"]
+        POINTS["Points / SfM / MVS"]
+        OTHERGT["Other Geometry Priors"]
+    end
+
+    INPUTS --> STEP
+    INPUTS --> OBJ
+
+    subgraph OUTPUTS["Semantic Quantities"]
+        RGB["RGB"]
+        DEPTH["Depth<br/>with explicit definition"]
+        NORMAL["Normal<br/>with explicit definition"]
+        POS["Position / Geometry"]
+        ALPHA["Alpha / Visibility"]
+        FEATURE["Features"]
+        AUX["Method-specific Quantities"]
+    end
+
+    QUANTITY --> OUTPUTS
+
+    subgraph GEOMETRY["Geometry Operations"]
+        MAPGEO["Map-based Geometry<br/>Depth / Normal Fusion"]
+        DIRECTGEO["Representation-based Geometry<br/>Field / Marching / Direct Extraction"]
+        PROCESS["Geometry Processing / Refinement"]
+        MAPGEO --> PROCESS
+        DIRECTGEO --> PROCESS
+    end
+
+    GEO --> GEOMETRY
+
+    subgraph RECIPES["Method Recipes"]
+        direction LR
+        VANILLA["Vanilla 3DGS"]
+        PGSR["PGSR"]
+        RADE["RaDe-GS"]
+        GOF["GOF"]
+        SUGAR["SuGaR"]
+        MILO["MILo"]
+        OTHER["Other Methods"]
+    end
+
+    RECIPES --> METHOD
+    RECIPES -.->|"select / replace / combine"| COMPONENTS
+
+    STAGE -->|"finished"| EXPORT["Export"]
+    REP --> EXPORT
+    QUANTITY --> EXPORT
+    GEO --> EXPORT
+    EXPORT --> RESULT["Images / Maps<br/>Scene Representation<br/>Point Cloud / Mesh / Surface"]
+```
+
+</details>
+
+### Method recipes
+
+An experiment configuration supplies the inputs, selected method, and
+settings for a specific run. A method recipe defines the scene
+representations, the stages, and the rendering, objective, optimization, and
+geometry components used in each stage. Recipes can share components or
+select different components for the same role.
+
+### Stage execution
+
+A stage can run an optimization loop or perform a single operation such as a
+geometry conversion. Periodic or conditional events can update the scene,
+change what happens on later iterations, or trigger a stage transition.
+A pipeline can optimize a scene representation, extract geometry from it,
+and then refine that geometry in a later stage.
+
+### Scene representations
+
+A scene can contain several representations at once. A representation can
+own its parameters or be computed from another representation. A recipe can
+express relationships such as a field derived from a set of primitives or
+primitives bound to a mesh. Stages pass updated scene state and computed
+outputs such as depth maps, fields, and meshes to later stages.
+
+### Geometric semantics
+
+Rendering produces images and geometric quantities from the scene and
+observation conditions. An objective can use rendered quantities, the
+representation itself, and external priors. Optimization updates parameter
+values, while representation updates can change the set of primitives or
+their connectivity. Components can be combined when their input and output
+definitions agree, including the coordinate convention, aggregation rule,
+and valid regions for a depth map.
+
+### Geometry processing and export
+
+Geometry can be reconstructed by fusing image-space quantities such as
+depth and normals, or extracted directly from a representation or a
+derived field. The resulting geometry can feed another stage or be exported
+alongside images, maps, and scene representations.
+
+## Explore the code
 
 | Source | Start here |
 | --- | --- |
 | [Gaussian operators](src/splatforge/gaussian/) | Versioned entry points and [tensor contracts](src/splatforge/gaussian/semantics.json) |
 | [Torch providers](src/splatforge/providers/torch/gaussian/) | Covariance, ray geometry, SH, compositing, depth distortion, ambiguity, opacity fields, and patch ZNCC |
-| [Method recipes](src/splatforge/studio/methods/) | RaDe-GS, AmbiSuR, and GOF configurations and pipeline factories |
+| [Method recipes](src/splatforge/studio/methods/) | Studio presets and training backends |
 | [Studio](src/splatforge/studio/) | Data, representations, training, resume, evaluation, viewer, and exporters |
 | [Core runtime](src/splatforge/core/) | Contracts, registries, provider capabilities, dispatch, and execution policy |
 | [Mesh utilities](src/splatforge/mesh/) | Tetrahedral extraction and geometry I/O |
-| [Independent companion](commercial_unbiased_gsplat/) | Unbiased Surfel and PGSR-style operators, installed separately from Studio |
+| [CUDA companion](commercial_unbiased_gsplat/) | Standalone operator package and Unbiased Surfel CUDA sources |
+| [PGSR and Unbiased Surfel setup](docs/releases/pgsr-preview.md) | COLMAP input, CUDA dependencies and TSDF mesh export |
 | [Tests](tests/) | Operator behavior, gradients, component integration, and synthetic workflows |
 
 RaDe-GS optionally integrates a pinned gsplat port. AmbiSuR and GOF use
-experimental paper-derived Torch compositions. The companion is not registered
-as additional Studio methods. Scope and source details are in the
-[Studio guide](docs/studio/PUBLIC_GUIDE.md) and [dependency notes](THIRD_PARTY.md).
+paper-derived Torch operators. AmbiSuR TNT uses an independent Triton renderer
+and scene-specific Tanks and Temples settings. MILo uses reference
+implementations for mesh topology and rasterization. See the
+[Studio guide](docs/studio/PUBLIC_GUIDE.md)
+and [dependency notes](THIRD_PARTY.md) for the requirements of each recipe.
 
 ## Try an operator
 
@@ -134,21 +282,26 @@ one line or use a backtick for continuation.
 
 ## Development status
 
+The optional [CPU mesh processing layer](docs/mesh/PROCESSING.md) includes
+clipping and capping, boundary patches, topology and intersection checks,
+constrained smoothing, and quadric error simplification.
+
 The prototype includes local tests and CPU CI for operators and synthetic
 workflows. Paper benchmark parity, real-scene quality acceptance, and arbitrary
 cross-method compatibility are not established by those checks. Accelerated
 backends require their own numerical and performance validation.
 
-The [source preview](https://github.com/KCBtheone/SplatForge/releases/tag/v0.0.1a1)
-provides a versioned code snapshot and validation record. Optional installable
-packages are available there as a convenience.
+The [source preview](https://github.com/KCBtheone/SplatForge/releases/tag/v0.0.1a3)
+provides the source tree, Python source distribution, and installable wheel.
 
 ## Documentation and development
 
 - [Studio guide](docs/studio/PUBLIC_GUIDE.md): inputs, backends, plugins, and exports.
+- [Studio architecture](docs/adr/0004-modular-surface-studio.md).
 - [Roadmap](docs/ROADMAP.md): feasibility work, the first operator library, and later expansion.
 - [Source and dependency notes](THIRD_PARTY.md).
-- [Preview release notes](docs/releases/0.0.1a1.md).
+- [Preview release notes](docs/releases/0.0.1a3.md).
+- [Preparing a public preview](docs/releases/README.md).
 - [Contributing](CONTRIBUTING.md).
 
 For the source checks:
@@ -158,10 +311,9 @@ python -m pip install -e '.[studio,test]'
 python tools/quality/run_phase0_checks.py
 ```
 
-The `Phase 0` name refers to the feasibility stage and its local checks, not a
-completed paper reproduction. CUDA backends require separate environment and
-GPU validation. The current release verification is described in the release
-notes.
+The Phase 0 checks cover the feasibility-stage implementation. CUDA backends
+require separate environment and GPU validation. The release notes describe
+verification for the tagged `v0.0.1a3` release.
 
 ## License
 
