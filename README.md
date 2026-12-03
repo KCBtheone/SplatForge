@@ -226,12 +226,15 @@ PGSR, and Unbiased Surfel recipes.
 
 RaDe-GS optionally integrates a pinned gsplat port. AmbiSuR and GOF use
 paper-derived Torch operators. AmbiSuR TNT uses an independent Triton renderer
-and scene-specific Tanks and Temples settings. The Studio implementations of
-PAGaS, 2DGS, QGS, SOF, GGGS, SoftGS, SuGaR and GSDF run locally with
-PyTorch and the Studio dependencies. These experimental recipes include
-per-pixel depth refinement, plane and quadratic ray intersections, stochastic
-transmittance, control-point editing, mesh-bound Gaussians and joint neural
-SDF training. MILo uses Studio's mesh renderer and SciPy topology. See the
+and scene-specific Tanks and Temples settings.
+
+Studio uses PyTorch and provides its own optional
+[CUDA kernels](src/splatforge/studio/native_kernels.cu) for selected operators in
+PAGaS, 2DGS, QGS, SOF, GGGS, SoftGS (including editing), SuGaR, and GSDF.
+These experimental recipes include per-pixel depth refinement, plane and
+quadratic ray intersections, stochastic transmittance, control-point editing,
+mesh-bound Gaussians and joint neural SDF training. MILo uses Studio's mesh
+renderer and SciPy topology. See the
 [Studio guide](docs/studio/PUBLIC_GUIDE.md)
 and [dependency notes](THIRD_PARTY.md) for the requirements of each recipe.
 
