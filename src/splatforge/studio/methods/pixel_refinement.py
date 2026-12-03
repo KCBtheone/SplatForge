@@ -9,13 +9,17 @@ import torch.nn.functional as F
 
 from ..config import DataConfig
 from ..data import parse_colmap
+from ..native_kernels import pixel_composite
 from ...providers.torch.gaussian.reference import pixel_rays
 
 
 def splat_pixels(
-    points, colors, camera, K, size, radius, *, world_sigma=None, depth_band=None
+    points, colors, camera, K, size, radius, *, world_sigma=None, depth_band=None,
+    native_cuda=False,
 ):
     """Compact image-space Gaussians with per-pixel front-to-back compositing."""
+    if native_cuda and not points.is_cuda:
+        raise ValueError("PAGaS CUDA compositing requires CUDA points")
     h, w = size
     xyz = points @ camera.world_to_camera[:3, :3].T + camera.world_to_camera[:3, 3]
     z = xyz[:, 2]
@@ -86,16 +90,18 @@ def splat_pixels(
         order = by_depth[px[by_depth].argsort(stable=True)]
         ids, px = ids[order], px[order]
         a = alpha[valid][order]
-        starts = torch.ones_like(px, dtype=torch.bool)
-        starts[1:] = px[1:] != px[:-1]
-        # A per-segment exclusive sum of log vacancy, with double precision
-        # for subtracting preceding segments on high-resolution images.
-        logt = F.pad(torch.log1p(-a).double().cumsum(0)[:-1], (1, 0))
-        t = (logt - logt[starts][starts.long().cumsum(0) - 1]).exp().to(a)
-        weighted = (a * t)[:, None]
-        rgb = rgb.index_add(0, px, weighted * colors[ids])
-        weight = weight.index_add(0, px, weighted)
-        depth = depth.index_add(0, px, weighted * z[ids, None])
+        if native_cuda:
+            rgb, weight, depth = pixel_composite(px, a, colors[ids], z[ids], h * w)
+        else:
+            starts = torch.ones_like(px, dtype=torch.bool)
+            starts[1:] = px[1:] != px[:-1]
+            # The log-vacancy prefix uses double precision across pixel segments.
+            logt = F.pad(torch.log1p(-a).double().cumsum(0)[:-1], (1, 0))
+            t = (logt - logt[starts][starts.long().cumsum(0) - 1]).exp().to(a)
+            weighted = (a * t)[:, None]
+            rgb = rgb.index_add(0, px, weighted * colors[ids])
+            weight = weight.index_add(0, px, weighted)
+            depth = depth.index_add(0, px, weighted * z[ids, None])
     return tuple(
         (v / weight.clamp_min(1e-6)).reshape(h, w, -1) for v in (rgb, depth)
     ) + (weight.reshape(h, w),)
@@ -191,7 +197,7 @@ def _photo_loss(prediction, image, alpha, weights):
     return 0.8 * l1 + 0.2 * (1 - (numerator / denominator.clamp_min(1e-12)).mean())
 
 
-def refine_view(target, contexts, steps, factors, world_span=None):
+def refine_view(target, contexts, steps, factors, world_span=None, *, native_cuda=False):
     camera, image, prior, valid = target
     if not valid.any():
         raise ValueError(f"No valid initial depth in {camera.name}")
@@ -248,6 +254,7 @@ def refine_view(target, contexts, steps, factors, world_span=None):
                     1.42,
                     world_sigma=sigma,
                     depth_band=depth_band,
+                    native_cuda=native_cuda,
                 )
                 loss = loss + _photo_loss(
                     pred * coverage[..., None], target_rgb, coverage, weights
@@ -342,6 +349,7 @@ def refine(config, result):
             config.train.steps,
             config.data.scale_factors,
             world_span,
+            native_cuda=config.render.native_cuda,
         )
         output = directory / f"{i:06d}.npz"
         temp = output.with_suffix(".tmp")

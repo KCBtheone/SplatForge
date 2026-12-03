@@ -48,7 +48,7 @@ def isolated_scene(tmp_path, monkeypatch):
     return scene
 
 
-def train(name, scene, run, steps, resume=False):
+def train(name, scene, run, steps, resume=False, *, device="cpu", native_cuda=False):
     argv = [
         "train",
         name,
@@ -59,7 +59,7 @@ def train(name, scene, run, steps, resume=False):
         "--steps",
         str(steps),
         "--device",
-        "cpu",
+        device,
         "--set",
         "train.seed=17",
         "--set",
@@ -73,6 +73,8 @@ def train(name, scene, run, steps, resume=False):
     ]
     if name != "milo":
         argv += ["--set", "loss.geometric_start=0"]
+    if native_cuda:
+        argv += ["--set", "render.native_cuda=true"]
     if resume:
         argv += ["--resume", "latest"]
     main(argv)
@@ -132,6 +134,45 @@ def test_resume_matches_uninterrupted_through_cli(name, isolated_scene, tmp_path
     if name == "milo":
         with pytest.raises(ValueError, match="mesh"):
             main(["export", "--run", str(split), "--kind", "mesh"])
+
+
+@pytest.mark.parametrize("name", ["qgs", "2dgs", "sof", "gggs"])
+def test_studio_cuda_surface_train_resume_and_export(name, studio_cuda_launches, isolated_scene, tmp_path):
+    split, reference = tmp_path / "native", tmp_path / "continuous"
+    train(name, isolated_scene, split, 1, device="cuda", native_cuda=True)
+    train(name, isolated_scene, split, 2, resume=True, device="cuda", native_cuda=True)
+    # Keep the numerical path fixed for the CUDA restart comparison.
+    train(name, isolated_scene, reference, 2, device="cuda", native_cuda=(name in ("qgs", "gggs", "sof")))
+    native, step = load_run(split)
+    continuous, continuous_step = load_run(reference)
+    assert step == continuous_step == 2 and native.config.render.native_cuda
+    sample = native.data.sample(1, native.model.device)
+    with torch.no_grad():
+        a = native.render(sample["camera"])
+        b = continuous.render(sample["camera"])
+        if name != "qgs":
+            native.renderer.config.native_cuda = False
+            same_state = native.render(sample["camera"])
+            native.renderer.config.native_cuda = True
+        # Near-zero orientation gradients can diverge under Adam on isotropic splats.
+        for field in ("rgb", "depth", "alpha", "normals"):
+            actual = getattr(a, field)
+            if name != "qgs":
+                # SOF's CUDA crossing uses sequential float32 transmittance.
+                if name == "sof" and field in ("depth", "alpha"):
+                    torch.testing.assert_close(actual, getattr(same_state, field), rtol=3e-4, atol=5e-5)
+                else:
+                    torch.testing.assert_close(actual, getattr(same_state, field), rtol=3e-5, atol=2e-6)
+            torch.testing.assert_close(actual, getattr(b, field), rtol=3e-4, atol=5e-5)
+    assert a.alpha.max() > 0
+    main(["export", "--run", str(split), "--kind", "gaussians"])
+    report = json.loads((split / "export.json").read_text())
+    assert len(PlyData.read(report["path"])["vertex"].data) == native.model.count
+    if name == "qgs":
+        main(["eval", "--run", str(split), "--split", "train", "--device", "cpu"])
+    if name == "sof":
+        assert {"solid_blend_order", "solid_field_forward"} <= studio_cuda_launches
+    assert {"surface_forward", "surface_backward"} <= studio_cuda_launches
 
 
 def test_wrong_backend_cannot_replace_saved_run(isolated_scene, tmp_path):
@@ -247,6 +288,7 @@ def test_first_preview_checkpoint_loss_schedule(name, isolated_scene, tmp_path):
         method=name, overrides=[f"data.source={json.dumps(str(isolated_scene))}"]
     )
     old = cfg.to_dict()
+    old["render"].pop("native_cuda")
     for key in ("normal_start", "solid_opacity", "solid_extent", "smoothness"):
         old["loss"].pop(key)
     old["loss"]["geometric_start"] = 2
@@ -264,3 +306,6 @@ def test_first_preview_checkpoint_loss_schedule(name, isolated_scene, tmp_path):
             == 0
         )
     check_resume_configuration(restored, old)
+    restored.render.native_cuda = True
+    with pytest.raises(ValueError, match="resume configuration changes"):
+        check_resume_configuration(restored, old)

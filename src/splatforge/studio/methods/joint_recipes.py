@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 
-from ..config import DataConfig, DensifyConfig, ExportConfig, ModelConfig, StudioConfig, TrainConfig
+from ..config import DataConfig, DensifyConfig, ExportConfig, ModelConfig, RenderConfig, StudioConfig, TrainConfig
 from .base import SurfaceMethod
 
 
@@ -16,11 +16,19 @@ class BoundData(DataConfig):
 
 
 @dataclass
+class GeometryRenderConfig(RenderConfig):
+    native_cuda: bool = False
+
+
+@dataclass
 class BoundConfig(StudioConfig):
     data: BoundData = field(default_factory=BoundData)
+    render: GeometryRenderConfig = field(default_factory=GeometryRenderConfig)
 
     def validate(self):
         super().validate()
+        if self.render.native_cuda and self.train.device.split(":")[0] != "cuda":
+            raise ValueError("SuGaR render.native_cuda requires train.device=cuda")
         if (
             not self.data.surface
             or not self.data.checkpoint
@@ -115,6 +123,7 @@ class JointDensify(DensifyConfig):
 @dataclass
 class JointConfig(StudioConfig):
     model: JointModel = field(default_factory=JointModel)
+    render: GeometryRenderConfig = field(default_factory=GeometryRenderConfig)
     densify: JointDensify = field(default_factory=JointDensify)
     train: JointTrain = field(default_factory=JointTrain)
     export: JointExport = field(default_factory=JointExport)
@@ -123,6 +132,10 @@ class JointConfig(StudioConfig):
         super().validate()
         if self.model.architecture not in ("legacy-fourier", "scaffold-fourier", "scaffold-grid"):
             raise ValueError("Unknown GSDF model architecture")
+        if self.render.native_cuda and (
+            self.model.architecture != "scaffold-grid" or self.train.device.split(":")[0] != "cuda"
+        ):
+            raise ValueError("GSDF render.native_cuda requires scaffold-grid and train.device=cuda")
         if self.model.geometry_profile not in ("tnt", "db", "mipnerf360", "stump", "dtu"):
             raise ValueError("Unknown GSDF foreground geometry profile")
         if type(self.model.hash_log2_size) is not int or not 1 <= self.model.hash_log2_size <= 21:

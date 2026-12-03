@@ -11,8 +11,10 @@ from scipy.spatial import ConvexHull
 from scipy.spatial.transform import Rotation
 import torch
 
+from splatforge.mesh.formats import read_mesh
 from splatforge.mesh.io import write_mesh
 from splatforge.studio.cameras import Camera
+from splatforge.studio.cli import main
 from splatforge.studio.methods import pagas, softgs
 from splatforge.studio.methods.pixel_refinement import refine_view
 from splatforge.studio.methods.soft_deform import Atlas, _model, _sh_basis, _sites, build, edit
@@ -63,6 +65,28 @@ def _empty_sfm_scene(root):
     return names
 
 
+def test_pagas_studio_cuda_depth_update(studio_cuda_launches, tmp_path):
+    scene = tmp_path / "scene"
+    _empty_sfm_scene(scene)
+    results = []
+    for native_cuda in (False, True):
+        cfg = pagas.PAGaS.default_config()
+        run = tmp_path / ("native" if native_cuda else "torch")
+        cfg.data.source, cfg.train.output = str(scene), str(run)
+        cfg.data.depth_folder = "depth"
+        cfg.data.target_view, cfg.data.scale_factors = 0, [2, 1]
+        cfg.train.device, cfg.train.steps = "cuda", 2
+        cfg.render.native_cuda = native_cuda
+        pagas.PAGaS.train_run(cfg.validate())
+        artifact = pagas.PAGaS.export_run(cfg, run)
+        assert artifact["views"] == 1
+        with np.load(run / "refinement" / "depth" / "000000.npz") as result:
+            results.append(result["arr_0"])
+    np.testing.assert_allclose(results[0], results[1], atol=2e-6, rtol=2e-6)
+    assert np.all(results[1][0] == 0) and np.any(results[1][1:] != np.float32(1.6))
+    assert {"pixel_forward", "pixel_backward"} <= studio_cuda_launches
+
+
 def test_pagas_resume_fills_missing_or_wrong_shape_views(tmp_path, monkeypatch):
     cfg = pagas.PAGaS.default_config()
     scene, output = tmp_path / "scene", tmp_path / "run"
@@ -76,11 +100,11 @@ def test_pagas_resume_fills_missing_or_wrong_shape_views(tmp_path, monkeypatch):
     refiner = pixel.refine_view
     calls = []
 
-    def interrupted(target, *args):
+    def interrupted(target, *args, **kwargs):
         calls.append(target[0].name)
         if len(calls) == 2:
             raise InterruptedError("between views")
-        return refiner(target, *args)
+        return refiner(target, *args, **kwargs)
 
     monkeypatch.setattr(pixel, "refine_view", interrupted)
     with pytest.raises(InterruptedError):
@@ -90,9 +114,9 @@ def test_pagas_resume_fills_missing_or_wrong_shape_views(tmp_path, monkeypatch):
     assert np.all(first[0] == 0) and np.all(first[1:] > 0)
     calls.clear()
 
-    def record(target, *args):
+    def record(target, *args, **kwargs):
         calls.append(target[0].name)
-        return refiner(target, *args)
+        return refiner(target, *args, **kwargs)
 
     monkeypatch.setattr(pixel, "refine_view", record)
     np.savez(folder / "000001.npz", np.ones((1, 1)))
@@ -419,6 +443,47 @@ def test_softgs_cuda_gram_and_cpu_edit_agree(source, tmp_path):
         (qb * np.exp(2 * sb[:, None])) @ qb.transpose(0, 2, 1),
         atol=3e-7,
     )
+
+
+def test_softgs_studio_cuda_build_and_edit(studio_cuda_launches, source, tmp_path):
+    root, _, controls, operator = source
+    native = tmp_path / "native"
+    main([
+        "train", "softgs", "--config", str(operator.parent / "config.yaml"),
+        "--output", str(native), "--device", "cuda", "--set", "render.native_cuda=true",
+    ])
+    main(["train", "--output", str(native), "--resume", "latest"])
+    with np.load(operator) as expected, np.load(native / "operator.npz") as actual:
+        for key in ("influence", "gradient", "support"):
+            np.testing.assert_allclose(actual[key], expected[key], atol=2e-6, rtol=2e-6)
+
+    target_path = tmp_path / "target.npy"
+    target = controls.copy()
+    target[-1] += [0.004, -0.007, 0.008]
+    np.save(target_path, target)
+
+    rows = []
+    for device, run in (("cpu", operator.parent), ("cuda", native)):
+        output = tmp_path / f"{device}.ply"
+        main([
+            "export", "--run", str(run), "--kind", "edit", "--device", device,
+            "--set", f"export.target_controls={json.dumps(str(target_path))}",
+            "--set", f"export.output={json.dumps(str(output))}",
+        ])
+        rows.append(PlyData.read(output)["vertex"].data)
+    for field in rows[0].dtype.names:
+        np.testing.assert_allclose(rows[0][field], rows[1][field], atol=1e-6, rtol=1e-6)
+
+    mesh = read_mesh(root / "mesh.ply")
+    charts = Atlas(mesh.vertices, mesh.faces, device="cuda")
+    with pytest.raises(ValueError, match="do not cover"):
+        charts.basis(np.array([[100.0, 100.0, 100.0]]))
+    np.save(target_path, controls * [-1.0, 1.0, 1.0])
+    folded = tmp_path / "folded.ply"
+    with pytest.raises(ValueError, match="folds"):
+        edit(root / "model.ply", native / "operator.npz", target_path, folded, device="cuda")
+    assert not folded.exists()
+    assert {"chart_basis", "apply_controls"} <= studio_cuda_launches
 
 
 def test_softgs_rejects_changed_source_support(source, tmp_path):

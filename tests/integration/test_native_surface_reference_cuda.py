@@ -169,6 +169,8 @@ def _paired_raster(count, *, case=None):
     view = GaussianView(m, q, s, a, sh, 0)
     view.signed_scales = s
     config = methods.get(mode).default_config().render
+    if mode != "gof":
+        config.native_cuda = True
     renderer_type = TorchRenderer if mode == "gof" else SurfaceRayRenderer
     result = renderer_type(config, mode=mode).render(view, camera)
     if mode == "qgs":

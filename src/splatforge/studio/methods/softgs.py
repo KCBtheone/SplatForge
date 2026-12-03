@@ -29,6 +29,11 @@ class SoftGSTrainConfig:
 
 
 @dataclass
+class SoftGSRenderConfig(NativeRenderConfig):
+    native_cuda: bool = False
+
+
+@dataclass
 class SoftGSExportConfig:
     kind: str = "operator"
     target_controls: str = ""
@@ -40,7 +45,7 @@ class SoftGSExportConfig:
 class SoftGSConfig:
     method: str = "softgs"
     data: SoftGSDataConfig = field(default_factory=SoftGSDataConfig)
-    render: NativeRenderConfig = field(default_factory=lambda: NativeRenderConfig("softgs-charts"))
+    render: SoftGSRenderConfig = field(default_factory=lambda: SoftGSRenderConfig("softgs-charts"))
     train: SoftGSTrainConfig = field(default_factory=SoftGSTrainConfig)
     export: SoftGSExportConfig = field(default_factory=SoftGSExportConfig)
 
@@ -63,6 +68,10 @@ class SoftGSConfig:
             raise ValueError("softgs-charts uses Studio color transport")
         if not isinstance(self.train.device, str) or not re.fullmatch(r"cpu|cuda(?::[0-9]+)?", self.train.device):
             raise ValueError("train.device must be cpu, cuda or cuda:N")
+        if self.render.native_cuda and (
+            self.render.backend != "softgs-charts" or self.train.device == "cpu"
+        ):
+            raise ValueError("SoftGS render.native_cuda requires softgs-charts and train.device=cuda")
         if self.export.kind not in ("method", "operator", "edit"):
             raise ValueError("SoftGS exports a source operator or an edited Gaussian PLY")
         if not isinstance(self.export.target_controls, str) or not isinstance(self.export.output, str):
@@ -142,16 +151,18 @@ class SoftGS:
                     from .soft_deform import validate_operator
                     validate_operator(operator)
                 return {"exporter": cls.exporter, "path": str(operator)}
-            if device not in (None, "cpu"):
-                raise ValueError("SoftGS edit runs on CPU")
+            if device is not None and not re.fullmatch(r"cpu|cuda(?::[0-9]+)?", str(device)):
+                raise ValueError("SoftGS edit device must be cpu, cuda or cuda:N")
             target = Path(config.export.target_controls).expanduser().resolve(strict=True)
             edited = output_path(config.export.output or root / "edited.ply")
             if edited.suffix.lower() != ".ply" or edited.exists():
                 raise ValueError("SoftGS edit needs a new .ply output path")
             if config.render.backend == "softgs-charts":
                 from .soft_deform import edit
-                edit(config.data.source, operator, target, edited)
+                edit(config.data.source, operator, target, edited, device=device or "cpu")
                 return {"exporter": "softgs-edit", "path": str(edited)}
+            if device not in (None, "cpu"):
+                raise ValueError("CUDA edit requires the Studio softgs-charts backend")
             command = [sys.executable, "-m", "softgs.cli"]
             if config.export.color_transport == "studio":
                 command = [sys.executable, "-c", "from splatforge.studio.methods.softgs import _edit; _edit()"]

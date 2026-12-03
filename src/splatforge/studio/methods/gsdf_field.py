@@ -7,13 +7,16 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
+from ..native_kernels import grid_sample, grid_sample_torch
+
 
 class ProgressiveGrid(nn.Module):
     levels = 16
     growth = 1.3195079107728942
 
-    def __init__(self, profile, log2_size):
+    def __init__(self, profile, log2_size, *, native_cuda=False):
         super().__init__()
+        self.native_cuda = native_cuda
         self.channels, self.start_level = (2, 4) if profile == "dtu" else (4, 8)
         self.scales = [32 * self.growth**i - 1 for i in range(self.levels)]
         self.resolutions = [math.ceil(s) + 1 for s in self.scales]
@@ -31,21 +34,13 @@ class ProgressiveGrid(nn.Module):
         result = [2 * x - 1]
         for i in range(count):
             table = self.tables[i]
-            position = x * self.scales[i] + 0.5
-            base = position.floor()
-            fraction = (position - base).unsqueeze(-2)
-            corners = self.corners + base.long().unsqueeze(-2)
-            a, b, c = corners.unbind(-1)
-            r = self.resolutions[i]
-            if r**3 <= len(table):
-                address = a + r * (b + r * c)
+            resolution = self.resolutions[i]
+            dense_resolution = resolution if resolution**3 <= len(table) else 0
+            if self.native_cuda:
+                features = grid_sample(x, table, self.scales[i], dense_resolution)
             else:
-                address = a ^ (b * 2654435761) ^ (c * 805459861)
-            # TCNN indexes unsigned 32-bit lattice coordinates, including for
-            # samples that fall just outside the foreground bounding box.
-            address = (address & 0xffffffff) % len(table)
-            weights = torch.where(self.corners.bool(), fraction, 1 - fraction).prod(-1)
-            result.append((weights.unsqueeze(-1) * table[address]).sum(-2))
+                features = grid_sample_torch(x, table, self.corners, self.scales[i], dense_resolution)
+            result.append(features)
         if count < self.levels:
             result.append(x.new_zeros(*x.shape[:-1], self.channels * (self.levels - count)))
         return torch.cat(result, dim=-1)

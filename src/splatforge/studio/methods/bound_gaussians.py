@@ -15,6 +15,7 @@ from ...mesh.formats import read_mesh
 from ...mesh.io import write_gaussians
 from ..cameras import Camera
 from ..data import Frame, ParsedScene, parsers
+from ..native_kernels import bound_centers
 from ..pipeline import GaussianPipeline
 
 
@@ -128,6 +129,7 @@ def _check_faces(triangles):
 class BoundGaussians(nn.Module):
     def __init__(self, config, points, colors, *, thickness=1e-6):
         super().__init__()
+        self.native_cuda = config.render.native_cuda
         mesh = read_mesh(config.data.surface)
         self.vertices = nn.Parameter(
             torch.as_tensor(
@@ -221,13 +223,20 @@ class BoundGaussians(nn.Module):
     def load_state_dict(self, state_dict, strict=True, assign=False):
         # Historical checkpoints cached only pairs with an edge's first face.
         # The saved faces determine both adjacency and orientation on restore.
-        neighbors, aligned = self._normal_pairs(state_dict["faces"].to(self.faces.device))
+        faces = state_dict["faces"].to(self.faces.device)
+        if self.native_cuda and faces.numel():
+            low, high = torch.aminmax(faces)
+            if low.item() < 0 or high.item() >= len(state_dict["vertices"]):
+                raise ValueError("Saved SuGaR face index is outside the vertex array")
+        neighbors, aligned = self._normal_pairs(faces)
         self.neighbors, self.aligned_edges = neighbors, aligned
         state_dict = {**state_dict, "neighbors": neighbors}
         return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     @property
     def means(self):
+        if self.native_cuda:
+            return bound_centers(self.vertices, self.faces, self.weights)
         return (self.weights @ self.vertices[self.faces]).reshape(-1, 3)
 
     def frame(self):

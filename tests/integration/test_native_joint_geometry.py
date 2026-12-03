@@ -167,6 +167,40 @@ def config(name, scene, output):
     return cfg.validate()
 
 
+@pytest.mark.parametrize("name", ["sugar", "gsdf"])
+def test_studio_cuda_joint_optimizer_step(name, studio_cuda_launches, small_scene, tmp_path):
+    updates = []
+    for native_cuda in (False, True):
+        torch.manual_seed(71)
+        cfg = config(name, small_scene, tmp_path / ("native" if native_cuda else "torch"))
+        cfg.train.device = "cuda"
+        cfg.render.native_cuda = native_cuda
+        pipeline = methods.get(name).make_pipeline(cfg.validate())
+        sample = pipeline.data.sample(0, pipeline.model.device)
+        optimizer = torch.optim.Adam(pipeline.parameters(), lr=1e-4)
+        if name == "sugar":
+            parameter = pipeline.model.vertices
+            step = 0
+        else:
+            parameter = pipeline.model.encoding.tables[0]
+            step = cfg.train.gaussian_warmup + cfg.loss.geometric_start
+            weight = pipeline.model.geometry[0].parametrizations.weight.original1
+            with torch.no_grad():
+                weight[:, 3:] += 0.001
+        loss, _, _ = pipeline.training_loss(sample, step)
+        loss.backward()
+        assert parameter.grad is not None
+        assert torch.isfinite(parameter.grad).all() and parameter.grad.abs().max() > 0
+        before = parameter.detach().clone()
+        optimizer.step()
+        assert (parameter != before).any() and torch.isfinite(parameter).all()
+        updates.append((loss.detach(), parameter.grad.detach(), parameter.detach()))
+    for actual, expected in zip(updates[1], updates[0]):
+        torch.testing.assert_close(actual, expected, rtol=3e-4, atol=2e-6)
+    required = {"bound_forward", "bound_backward"} if name == "sugar" else {"grid_forward", "grid_backward"}
+    assert required <= studio_cuda_launches
+
+
 @pytest.mark.parametrize("k", [1, 3, 4, 6])
 def test_mesh_color_packing_and_deformed_tangent_plane(k, small_scene, tmp_path):
     cfg = config("sugar", small_scene, tmp_path / "sugar")
@@ -610,8 +644,16 @@ def test_joint_config_requires_valid_sampling(key, value, small_scene, tmp_path)
 
 
 @pytest.mark.parametrize("method", ["sugar", "gsdf"])
-def test_true_interruption_resume_and_artifact_roundtrip(method, small_scene, tmp_path):
+@pytest.mark.parametrize("backend", ["torch-cpu", "studio-cuda"])
+def test_true_interruption_resume_and_artifact_roundtrip(
+    method, backend, small_scene, tmp_path, request
+):
     cfg = config(method, small_scene, tmp_path / method)
+    if backend == "studio-cuda":
+        launches = request.getfixturevalue("studio_cuda_launches")
+        cfg.train.device = "cuda"
+        cfg.render.native_cuda = True
+        cfg.validate()
     if method == "gsdf":
         cfg.densify.stat_start = 0
         cfg.densify.start, cfg.densify.stop, cfg.densify.interval = 1, 4, 2
@@ -634,18 +676,21 @@ def test_true_interruption_resume_and_artifact_roundtrip(method, small_scene, tm
     initial = start_state[watched].detach().clone()
     resumed = Trainer(cfg, resume="latest")
     result = resumed.run()
-    reopened, step = load_run(cfg.train.output, device="cpu")
+    reopened, step = load_run(cfg.train.output)
     assert (
         step == 3 and (result.model.state_dict()[watched] - initial).abs().max() > 1e-7
     )
-    sample = result.data.sample(0)
+    sample = result.data.sample(0, result.model.device)
     actual = reopened.render(sample["camera"])
     torch.testing.assert_close(actual.rgb, result.render(sample["camera"]).rgb)
     artifact = result.save_representation(tmp_path)
     records = PlyData.read(artifact["path"])["vertex"]
     assert len(records) == result.model.count
     if method == "gsdf":
-        assert result.model.count == 25 and int(result.model.joint_updates) == 2
+        assert 0 < result.model.count <= cfg.densify.max_gaussians
+        if backend == "torch-cpu":
+            assert result.model.count == 25
+        assert int(result.model.joint_updates) == 2
         assert (
             len(result.model.params["latent"])
             == len(result.model.params["offsets"])
@@ -655,7 +700,9 @@ def test_true_interruption_resume_and_artifact_roundtrip(method, small_scene, tm
         mesh = read_mesh(meta["path"])
         assert len(mesh.faces) == meta["faces"] > 0 and np.isfinite(mesh.vertices).all()
         residual = (
-            reopened.model.field(torch.from_numpy(mesh.vertices.copy()).float())[0]
+            reopened.model.field(torch.as_tensor(
+                mesh.vertices.copy(), device=reopened.model.device, dtype=reopened.model.means.dtype
+            ))[0]
             .abs()
             .max()
         )
@@ -674,3 +721,13 @@ def test_true_interruption_resume_and_artifact_roundtrip(method, small_scene, tm
         torch.testing.assert_close(
             value, result.model.state_dict()[name], rtol=3e-5, atol=2e-6
         )
+    if backend == "studio-cuda":
+        if method == "sugar":
+            assert {"bound_forward", "bound_backward"} <= launches
+            invalid = reopened.model.state_dict()
+            invalid["faces"] = invalid["faces"].clone()
+            invalid["faces"][0, 0] = len(invalid["vertices"])
+            with pytest.raises(ValueError, match="outside the vertex array"):
+                reopened.model.load_state_dict(invalid)
+        else:
+            assert {"grid_forward", "grid_backward", "grid_double_backward"} <= launches

@@ -69,6 +69,8 @@ def check_resume_configuration(current, stored):
             record["model"].pop("paper_decoupled_appearance",None)
         if not record["model"].get("paper_sh_lr_split",False):
             record["model"].pop("paper_sh_lr_split",None)
+        if record["render"].get("native_cuda") is False:
+            record["render"].pop("native_cuda")
         for key in (
             "output",
             "device",
@@ -414,6 +416,8 @@ def load_run(root, *, device=None, checkpoint="latest.pt"):
         raise ValueError(f"{config.method} uses native checkpoints. Use sf-export --run {root} for geometry.")
     if device:
         config.train.device = device
+        if torch.device(device).type == "cpu" and getattr(config.render, "native_cuda", False):
+            config.render.native_cuda = False
     payload = load_checkpoint(root / "checkpoints" / checkpoint, config.train.device)
     pipeline = recipe.make_pipeline(config)
     pipeline.load_state_dict(payload["pipeline"])

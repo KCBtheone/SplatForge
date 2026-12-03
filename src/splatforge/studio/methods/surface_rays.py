@@ -1,9 +1,18 @@
 """Ray intersections and transmittance for the surface-splat recipes."""
 
+import math
+
 import torch
 import torch.nn.functional as F
 
 from ...providers.torch.gaussian.reference import pixel_rays, rotation_matrix, sh_color
+from ..native_kernels import (
+    quadric_footprint,
+    solid_blend_order,
+    solid_field_forward,
+    stochastic_median_forward,
+    surface_composite,
+)
 from ..renderers import RenderOutput
 
 
@@ -58,52 +67,165 @@ def quadric_bounds(center, basis, scales, focal, principal, extent):
     return projected.amin(dim=1), projected.amax(dim=1)
 
 
-def quadric_intersection(origin, direction, scales, near, far, extent, *, author_kernel=False, positive=True):
+def _fused_rotation(quats):
+    """Build a local basis using fused quaternion products."""
+    w, x, y, z = F.normalize(quats, dim=-1).unbind(-1)
+    yy, zz = y.square(), z.square()
+    return torch.stack((
+        1 - 2 * torch.addcmul(zz, y, y),
+        2 * torch.addcmul(-w * z, x, y),
+        2 * torch.addcmul(x * z, w, y),
+        2 * torch.addcmul(w * z, x, y),
+        1 - 2 * torch.addcmul(zz, x, x),
+        2 * torch.addcmul(-w * x, y, z),
+        2 * torch.addcmul(x * z, -w, y),
+        2 * torch.addcmul(w * x, y, z),
+        1 - 2 * torch.addcmul(yy, x, x),
+    ), dim=-1).reshape(-1, 3, 3)
+
+
+def _quadric_local_direction(ray, basis):
+    x, y, z = ray.split(1, dim=-1)
+    bx, by, bz = basis.unbind(-2)
+    return torch.addcmul(y * by, x, bx) + z * bz
+
+
+class _QuadricAuthorRoots(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, origin, direction, scales):
+        # The signed local quadratic is written without scaling the z term
+        # to one. Small leading coefficients amplify rounding at this step.
+        safe = scales.abs().clamp_min(1e-8).copysign(scales)
+        inv_x, inv_y = safe[..., :2].square().reciprocal().copysign(safe[..., :2]).unbind(-1)
+        inv_z = safe[..., 2].reciprocal()
+        dx, dy, dz = direction.unbind(-1)
+        ox, oy, oz = origin.unbind(-1)
+        a = torch.addcmul((inv_y * dy) * dy, inv_x * dx, dx)
+        mixed = torch.addcmul((inv_y * oy) * dy, inv_x * ox, dx)
+        b = torch.addcmul(2 * mixed, -inv_z, dz)
+        offset = torch.addcmul((inv_y * oy) * oy, inv_x * ox, ox)
+        c = torch.addcmul(offset, -inv_z, oz)
+        aw, bw, cw = a.double(), b.double(), c.double()
+        disc = (bw.square() - 4 * aw * cw).to(a)
+        valid = (a != 0) & (disc >= 0)
+        inverse = torch.where(valid, 2 * a, 1.0).reciprocal()
+        span = disc.clamp_min(0).sqrt()
+        side = a.sign().unsqueeze(-1) * a.new_tensor([-1, 1])
+        # Keep the half-gap in renderer precision and the midpoint in double.
+        midpoint = (-bw * inverse).unsqueeze(-1)
+        branch = side * (span * inverse).unsqueeze(-1)
+        roots = (midpoint + branch).to(a)
+        ctx.save_for_backward(origin, direction, inv_x, inv_y, inv_z,
+                              b, c, inverse, span, side, roots, valid)
+        ctx.mark_non_differentiable(valid)
+        return roots, valid
+
+    @staticmethod
+    def backward(ctx, grad_roots, _grad_valid):
+        origin, direction, inv_x, inv_y, inv_z, b, c, inverse, span, side, roots, valid = ctx.saved_tensors
+        active = (valid & (span > 0) & inverse.isfinite()).unsqueeze(-1) & roots.isfinite()
+        roots = torch.where(active, roots, 0.0)
+        grad_roots = torch.where(active, grad_roots, 0.0)
+        inv_disc = torch.where(span > 0, span, 1.0).reciprocal()
+        slope = side * inv_disc.unsqueeze(-1)
+        inv = torch.where(inverse.isfinite(), inverse, 0.0).unsqueeze(-1)
+        da = ((2 * (grad_roots * inv)).double() * (-roots - c.double().unsqueeze(-1) * slope)).to(b)
+        db = (grad_roots.double() * (b.double().unsqueeze(-1) * slope - 1) * inv).to(b)
+        dc = -grad_roots * slope
+        da, db, dc = (part.sum(dim=-1, keepdim=True) for part in (da, db, dc))
+        metric = 2 * torch.stack((inv_x, inv_y), dim=-1)
+        ray_xy = direction[..., :2] * metric
+        origin_xy = origin[..., :2] * metric
+        d_origin = torch.addcmul(dc * origin_xy, db, ray_xy)
+        d_direction = torch.addcmul(db * origin_xy, da, ray_xy)
+        origin_grad = torch.cat((d_origin, -dc * inv_z[..., None]), -1)
+        direction_grad = torch.cat((d_direction, -db * inv_z[..., None]), -1)
+        return origin_grad.sum_to_size(origin.shape), direction_grad, None
+
+
+class _QuadricAuthorArc(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, radius, bend):
+        safe_bend = torch.where(bend != 0, bend, 1.0)
+        shape = 2 * safe_bend * radius
+        slope = torch.addcmul(torch.ones_like(shape), shape, shape).sqrt()
+        argument = (slope + shape).clamp_min(torch.finfo(shape.dtype).tiny)
+        logarithm = argument.log2() * math.log(2)
+        integrated = logarithm * (4 * safe_bend).reciprocal()
+        arc = (integrated.double() + 0.5 * radius.double() * slope.double()).to(radius)
+        ctx.save_for_backward(radius, bend, slope, arc)
+        return arc
+
+    @staticmethod
+    def backward(ctx, grad_arc):
+        radius, bend, slope, arc = ctx.saved_tensors
+        safe_bend = torch.where(bend != 0, bend, 1.0)
+        # Differentiate the two terms at the rounded arc value. Near a
+        # saddle's asymptote the final subtraction can lose precision.
+        chain = grad_arc * slope / (2 * safe_bend)
+        grad_bend = torch.addcmul(-(grad_arc * arc / safe_bend), 2 * radius, chain)
+        return grad_arc * slope, grad_bend
+
+
+def quadric_intersection(
+    origin, direction, scales, near, far, extent, *, author_kernel=False, positive=True, native_cuda=False,
+):
     """First supported forward hit on z = kx*x^2 + ky*y^2, in local coordinates."""
     xy = origin[..., :2]
     uv = direction[..., :2]
     radii = scales[..., :2].abs().clamp_min(1e-8)
     curvature = scales[..., 2:] * scales[..., :2].sign() / radii.square()
-    # QGS optimizes scale through the footprint and normal at the hit. Its
-    # raster backward holds the root fixed only for the scale contribution.
-    root_curvature = curvature.detach() if author_kernel else curvature
-    a = (root_curvature * uv.square()).sum(-1)
-    b = 2 * (root_curvature * uv * xy).sum(-1) - direction[..., 2]
-    c = (root_curvature * xy.square()).sum(-1) - origin[..., 2]
-    disc = b.square() - 4 * a * c
-    # Stable roots also when the first hit is close to the origin.
-    q = -0.5 * (b + torch.where(b >= 0, 1.0, -1.0) * disc.clamp_min(1e-20).sqrt())
-    linear = a.abs() < 1e-8
-    linear_hit = _div(-c, b)
-    # Retain dz/da = -z²/b at the plane limit, including a = 0.
-    linear_hit = linear_hit - _div(a * linear_hit.square(), b + 2 * a * linear_hit)
-    first = torch.where(linear, linear_hit, _div(q, a))
-    second = torch.where(linear, first, _div(c, q))
-    roots = torch.stack(
-        (torch.minimum(first, second), torch.maximum(first, second)), -1
-    )
+    if author_kernel:
+        # Scale updates come through the footprint and normal at the hit.
+        roots, good = _QuadricAuthorRoots.apply(origin, direction, scales.detach())
+    else:
+        a = (curvature * uv.square()).sum(-1)
+        b = 2 * (curvature * uv * xy).sum(-1) - direction[..., 2]
+        c = (curvature * xy.square()).sum(-1) - origin[..., 2]
+        disc = b.square() - 4 * a * c
+        q = -0.5 * (b + torch.where(b >= 0, 1.0, -1.0) * disc.clamp_min(1e-20).sqrt())
+        linear = a.abs() < 1e-8
+        linear_hit = _div(-c, b)
+        # Retain dz/da = -z²/b at the plane limit, including a = 0.
+        linear_hit = linear_hit - _div(a * linear_hit.square(), b + 2 * a * linear_hit)
+        first = torch.where(linear, linear_hit, _div(q, a))
+        second = torch.where(linear, first, _div(c, q))
+        roots = torch.stack((torch.minimum(first, second), torch.maximum(first, second)), -1)
+        good = ((disc >= 0) | linear) & (~linear | (b.abs() > 1e-12))
     in_range = torch.isfinite(roots) if author_kernel else (roots > near) & (roots < far)
     supported_roots = torch.where(in_range, roots, 0.0)
-    hit = xy.unsqueeze(-2) + supported_roots.unsqueeze(-1) * uv.unsqueeze(-2)
-    lengths2 = hit.square().sum(-1)
-    radial_length2 = lengths2 + 1e-7 if author_kernel else lengths2.clamp_min(1e-20)
-    radial = hit.square() / radial_length2.unsqueeze(-1)
-    bend = (radial * curvature.unsqueeze(-2)).sum(-1)
-    u = 2 * bend * radial_length2.sqrt()
-    ratio = torch.where(u.abs() < 1e-3, 1 - u.square() / 6, _div(torch.asinh(u), u))
-    arc_ratio = 0.5 * ((1 + u.square()).sqrt() + ratio)
-    distance2 = (hit / radii.unsqueeze(-2)).square().sum(-1) * arc_ratio.square()
-    good = ((disc >= 0) | linear) & (~linear | (b.abs() > 1e-12))
+    hit = torch.addcmul(xy.unsqueeze(-2), supported_roots.unsqueeze(-1), uv.unsqueeze(-2))
     if author_kernel:
-        # The author's CUDA path evaluates quadratic roots even on the axis.
-        good = good & (a != 0)
+        # Off-support roots cannot contribute to either map or adjoint.
+        hit = torch.where((good.unsqueeze(-1) & in_range)[..., None], hit, 0.0)
+    if author_kernel and native_cuda and hit.dtype == torch.float32:
+        distance2, footprint_valid = quadric_footprint(hit, scales)
+    elif author_kernel:
+        x, y = hit.unbind(dim=-1)
+        radial2 = ((x.square() + y.square()).double() + 1e-7).to(x)
+        cos2, sin2 = x.square() / radial2, y.square() / radial2
+        inv_x, inv_y = radii.square().reciprocal().unsqueeze(-2).unbind(dim=-1)
+        sign_x, sign_y = scales[..., :2].sign().unsqueeze(-2).unbind(dim=-1)
+        bend = scales[..., 2:] * torch.addcmul((sign_y * inv_y) * sin2, sign_x * inv_x, cos2)
+        arc = _QuadricAuthorArc.apply(radial2.sqrt(), bend)
+        radial_precision = torch.addcmul(inv_y * sin2, inv_x, cos2)
+        distance2 = arc.square() * radial_precision
+        footprint_valid = (bend != 0) & distance2.isfinite()
+    else:
+        radial2 = hit.square().sum(-1).clamp_min(1e-20)
+        radial = hit.square() / radial2.unsqueeze(-1)
+        bend = (radial * curvature.unsqueeze(-2)).sum(-1)
+        u = 2 * bend * radial2.sqrt()
+        ratio = torch.where(u.abs() < 1e-3, 1 - u.square() / 6, _div(torch.asinh(u), u))
+        arc_ratio = 0.5 * ((1 + u.square()).sqrt() + ratio)
+        distance2 = (hit / radii.unsqueeze(-2)).square().sum(-1) * arc_ratio.square()
     valid = good.unsqueeze(-1) & in_range & (distance2 <= extent**2)
     if author_kernel:
-        valid = valid & (bend != 0)
+        valid = valid & footprint_valid
     which = (~valid[..., :1]).long()
     z = supported_roots.gather(-1, which).squeeze(-1)
     norm2 = distance2.gather(-1, which).squeeze(-1)
-    p = xy + z.unsqueeze(-1) * uv
+    p = hit.gather(-2, which.unsqueeze(-1).expand(*which.shape, 2)).squeeze(-2)
     normal = torch.cat((2 * curvature * p, -torch.ones_like(p[..., :1])), -1)
     supported = valid.any(-1)
     if author_kernel and positive:
@@ -154,13 +276,14 @@ def quadric_blend_order(depth, alpha, sort_depth):
     return ordered, index >= len(arrival) - 1
 
 
-def conditional_gaussians(center, basis, scales, near, *, training_adjoint=False):
+def conditional_gaussians(center, basis, scales, near, *, training_adjoint=False, view_limit=None):
     """Project covariance to (x/z,y/z,radial distance) at the anchor."""
     z = center[:, 2].clamp_min(near)
     uv = center[:, :2] / z[:, None]
-    ray = F.pad(uv, (0, 1), value=1.0)
+    projected_uv = uv if view_limit is None else uv.clamp(-view_limit, view_limit)
+    ray = F.pad(projected_uv, (0, 1), value=1.0)
     xy = torch.eye(2, device=center.device, dtype=center.dtype).expand(len(z), 2, 2)
-    projection = torch.cat((xy, -uv[:, :, None]), dim=-1) / z[:, None, None]
+    projection = torch.cat((xy, -projected_uv[:, :, None]), dim=-1) / z[:, None, None]
     d = torch.cat((projection, F.normalize(ray, dim=-1)[:, None]), dim=1)
     axes = basis * scales[:, None]
     projected = d @ axes
@@ -177,12 +300,17 @@ def conditional_gaussians(center, basis, scales, near, *, training_adjoint=False
     gain = torch.stack(((radial * tangent).sum(-1), (radial * bitangent).sum(-1)), dim=-1)
     local_center_ray = (d[:, 2:3] @ basis).squeeze(1)
     precision = (local_center_ray / scales).square().sum(-1)
+    projected_normal = -(local_center_ray / scales.square())
+    normal = F.normalize((basis @ projected_normal[..., None]).squeeze(-1), dim=-1)
     if training_adjoint:
+        # The CUDA normal adjoint projects onto the tangent of the unit
+        # normal using the norm of that unit vector in its denominator.
+        scale = (projected_normal.norm(dim=-1) / precision).detach()
+        normal = normal.detach() + scale[:, None] * (normal - normal.detach())
         # The GGGS scale-of-ray adjoint differentiates the direction's
         # Euclidean norm, but holds its numerator direction fixed for centers.
         fixed_direction = (ray.detach()[:, None] @ basis).squeeze(1)
         precision = (fixed_direction / scales).square().sum(-1) / ray.square().sum(-1)
-    normal = F.normalize(-(local_center_ray / scales.square()), dim=-1)
     return uv, footprint, gain, center.norm(dim=-1), precision, normal
 
 
@@ -196,6 +324,166 @@ def conditional_ray(ray, parameters):
     length = ray.norm(dim=-1, keepdim=True)
     depth = (radius + x * gain[:, 0] + y * gain[:, 1]) / length
     return cost, depth, precision * length.square(), normal.expand(len(ray), -1, -1)
+
+
+GGGS_TILE = 16
+SOF_TILE = 16
+
+
+def gggs_tile_bounds(pixel_center, footprint, focal, width, height):
+    """Bin GGGS's projected covariance in integer-centered tile coordinates."""
+    horizontal, shear, vertical = (footprint * focal[[0, 1, 1]]).unbind(-1)
+    trace_half = 0.5 * (horizontal.square() + shear.square() + vertical.square())
+    determinant = (horizontal * vertical).square()
+    eigenvalue = trace_half + (trace_half.square() - determinant).clamp_min(0.1).sqrt()
+    radius = (3 * eigenvalue.sqrt()).ceil()
+    offset = radius[:, None]
+    grid = pixel_center.new_tensor([(width + GGGS_TILE - 1) // GGGS_TILE,
+                                    (height + GGGS_TILE - 1) // GGGS_TILE])
+    lower = ((pixel_center - offset) / GGGS_TILE).floor().clamp_min(0).minimum(grid)
+    upper = ((pixel_center + offset + GGGS_TILE - 1) / GGGS_TILE).floor().clamp_min(0).minimum(grid)
+    return radius, lower, upper
+
+
+def _solid_tile_bounds(center, basis, scales, opacity, screen, focal, width, height, near):
+    size = focal.new_tensor([width, height])
+    z = center[:, 2:].clamp_min(near)
+    limit = 0.65 * size / focal
+    uv = (center[:, :2] / z).clamp(-limit, limit)
+    jacobian = torch.cat((torch.eye(2, device=center.device, dtype=center.dtype).expand(len(center), -1, -1),
+                          -uv[..., None]), dim=-1) * (focal / z)[..., None]
+    projected = jacobian @ (basis * scales[:, None])
+    covariance = projected @ projected.transpose(-1, -2)
+    variance = covariance.diagonal(dim1=-2, dim2=-1)
+    half_trace = 0.5 * variance.sum(-1)
+    determinant = variance.prod(-1) - covariance[:, 0, 1].square()
+    radius = (half_trace + (half_trace.square() - determinant).clamp_min(0.01).sqrt()).sqrt()
+    extent = (2 * (255 * opacity).clamp_min(1.0).log()).sqrt().clamp_max(3.33)
+    offset = extent[:, None] * variance.sqrt()
+    grid = (size / SOF_TILE).ceil()
+    lower = ((screen - 0.5 - offset) / SOF_TILE).floor().clamp_min(0).minimum(grid)
+    upper = ((screen - 0.5 + offset) / SOF_TILE).ceil().clamp_min(0).minimum(grid)
+    visible = ((center[:, 2] > near) & (opacity >= 1 / 255) & (determinant > 0)
+               & (lower < upper).all(-1))
+    return (extent * radius).ceil(), lower, upper, visible, covariance
+
+
+def _solid_dot(u, v):
+    ux, uy, uz = u.unbind(-1)
+    vx, vy, vz = v.unbind(-1)
+    return torch.addcmul(torch.addcmul(ux * vx, uy, vy), uz, vz)
+
+
+def _solid_precision_dot(u, v):
+    ux, uy, uz = u.unbind(-1)
+    vx, vy, vz = v.unbind(-1)
+    return torch.addcmul(torch.addcmul(uy * vy, ux, vx), uz, vz)
+
+
+def _solid_ray_coefficients(center, basis, scales):
+    # Evaluate a camera ray r as A*t^2 + B*t + C using the precision
+    # matrix in camera coordinates and the camera's local Gaussian offset.
+    inverse_variance = (scales.double().square() + 1e-7).reciprocal()
+    scaled_basis = (basis.double() * inverse_variance[:, None]).to(basis)
+    offset = _solid_dot(-center[:, None], basis.transpose(-1, -2))
+    matrix = _solid_precision_dot(scaled_basis[:, :, None], basis[:, None])
+    ij = torch.arange(3, device=basis.device)
+    matrix = matrix[:, torch.minimum(ij[:, None], ij), torch.maximum(ij[:, None], ij)]
+    linear = _solid_precision_dot(scaled_basis, offset[:, None])
+    constant = _solid_dot(offset.square().double(), inverse_variance).to(basis)
+    return matrix, linear, constant
+
+
+@torch.no_grad()
+def _solid_order_keys(pixel, covariance, matrix, linear, focal, principal, left, top):
+    corner = pixel.new_tensor([left, top])
+    end = corner + SOF_TILE - 1
+    edge = torch.where(pixel < corner, corner, end)
+    outside = (pixel < corner) | (pixel > end)
+    variance = covariance.diagonal(dim1=-2, dim2=-1).flip(-1).clamp_min(1e-12)
+    tangency = pixel - (covariance[:, 0, 1:2] / variance) * (pixel - edge).flip(-1)
+    anchor = torch.where(outside.flip(-1), tangency.maximum(corner).minimum(end), edge)
+    anchor = torch.where(outside.any(-1, keepdim=True), anchor, pixel)
+
+    def direction(points):
+        return F.normalize(F.pad((points - principal) / focal, (0, 1), value=1.0), dim=-1)
+
+    def distance(ray):
+        projected = _solid_dot(matrix, ray[..., None, :])
+        return -_solid_dot(linear, ray) / _solid_dot(projected, ray).clamp_min(1e-5)
+
+    stages = []
+    for block in (4, 2):
+        coord = torch.arange(SOF_TILE // block, device=pixel.device, dtype=pixel.dtype)
+        y, x = torch.meshgrid(coord * block + block / 2, coord * block + block / 2, indexing="ij")
+        cell_center = torch.stack((x, y), dim=-1).reshape(-1, 2) + corner
+        stages.append(distance(direction(cell_center)[:, None, :]))
+    return distance(direction(anchor)).clamp_min(-8).argsort(stable=True), *stages
+
+
+def _solid_project(vector, x, y):
+    a, b, c = vector.unbind(-1)
+    return torch.addcmul(b * y, a, x) + c
+
+
+def _solid_ray(ray, matrix, linear, constant):
+    x, y = ray[:, :1], ray[:, 1:2]
+    projected = _solid_project(matrix, x[..., None], y[..., None])
+    quadratic = _solid_project(projected, x, y).clamp_min(1e-12)
+    linear = 2 * _solid_project(linear, x, y)
+    peak = -0.5 * linear / quadratic
+    cost = torch.addcmul(constant, -0.25 * linear, linear / quadratic)
+    cost = cost + (cost.clamp_min(0.0) - cost).detach()
+    length = (projected.square().sum(dim=-1, keepdim=True) + 1e-7).sqrt()
+    return peak, cost, -projected / length, quadratic, linear
+
+
+def _author_solid_maps(
+    peak, quadratic, linear, constant, opacity, alpha, before, index, median, ndc_scale,
+    *, native_cuda=False,
+):
+    opacity = opacity.to(peak)
+    base = opacity.clamp_min(1 / 255)
+    if native_cuda:
+        hit_depth, samples, occupancy = solid_field_forward(
+            peak, quadratic, linear, constant, opacity, alpha, before, index,
+        )
+    else:
+        # The Gaussian response at the crossing is the difference of two
+        # reciprocals, which is sensitive to rounding near half transmittance.
+        crosses = (before > 0.5) & (before * (1 - alpha) < 0.5)
+        response = (base.reciprocal().double() - 0.5 / (before * base).double().clamp_min(1e-20)).to(base)
+        shifted = constant + 2 * response.clamp_min(1e-20).log()
+        discriminant = torch.addcmul(linear.square(), -4 * quadratic, shifted)
+        crossing = ((-linear - (discriminant.abs() + 1e-9).sqrt()) * 0.5) / quadratic
+        hit_depth = torch.where(crosses, crossing, peak).gather(-1, index.clamp_min(0))
+        hit_depth = torch.where(index >= 0, hit_depth, 0.0)
+    # Training differentiates the selected Gaussian peak.
+    depth = hit_depth.detach() + (median - median.detach())
+
+    # Query the camera-side Gaussian tail at a fixed depth. On the far
+    # side of a peak, its opacity stays at the peak value.
+    query = depth.detach()
+    field_cost = torch.addcmul(linear * query, quadratic * query, query) + constant
+    field_cost = field_cost + (field_cost.clamp_min(0.0) - field_cost).detach()
+    evaluated = opacity * (-0.5 * field_cost).exp()
+    evaluated = evaluated + (evaluated.clamp_max(0.99) - evaluated).detach()
+    hit = torch.where((alpha > 0) & (query < peak), evaluated, alpha)
+    if native_cuda:
+        hit = samples + (hit - hit.detach())
+    vacancy = 1 - hit
+    if not native_cuda:
+        occupancy = 1 - vacancy.prod(-1, keepdim=True)
+    prefix = F.pad(vacancy[..., :-1].cumprod(-1), (1, 0), value=1.0)
+    slope = ((1 - occupancy - prefix * hit) / vacancy).detach()
+    occupancy = occupancy.detach() + ((hit - hit.detach()) * slope).sum(-1, keepdim=True)
+
+    edge = constant - 2 * (255 * base.detach()).log()
+    span = torch.addcmul(linear.square(), -4 * quadratic, edge)
+    span = span + (span.abs() - span).detach()
+    spread = (span + 1e-9).sqrt() * (2 * quadratic) / linear.square().clamp_min(1e-12)
+    extent = ndc_scale * torch.where(alpha > 0, before.detach() * spread, 0.0).sum(-1, keepdim=True)
+    return depth, occupancy, extent
 
 
 def sorted_solid_depth(peak, precision, alpha, before, median, *, peak_adjoint=False):
@@ -267,14 +555,51 @@ def surface_quantile(peak, precision, alpha, mode, near, far):
     return torch.where(crossed, (z - _div(residual, slope)).clamp(near, far), 0.0)
 
 
-def gggs_median(ordered_peaks, precision, alpha, coarse_depth, ray_length):
-    # The stochastic-solid solver searches 0.4 world units either side
-    # of the coarse radial median. The rendered map records camera-z.
-    half_interval = 0.4 / ray_length
-    lower = (coarse_depth.detach() - half_interval).clamp_min(0.)
-    upper = coarse_depth.detach() + half_interval
-    median = surface_quantile(ordered_peaks, precision, alpha, "gggs", lower, upper)
-    return torch.where((1 - alpha).prod(-1, keepdim=True) <= .45, median, 0.)
+def _gggs_radial_search(peak, inverse_width, alpha, anchor, tail):
+    lower = (anchor - 0.4).clamp_min(0.0)
+    upper = (anchor + 0.4).clamp_min(0.0)
+    positions = torch.arange(9, dtype=peak.dtype, device=peak.device)
+    near_sample = far_sample = torch.ones_like(lower)
+    bracket = tail <= 0.45
+    for level in range(5):
+        step = (upper - lower) / 8
+        offsets = positions if level == 0 else positions[1:-1]
+        query = torch.addcmul(lower, step, offsets)
+        delta = (query[..., None] - peak[:, None]) * inverse_width[:, None]
+        profile = torch.where(inverse_width[:, None] > 0, (-0.5 * delta.square()).exp(), 0.0)
+        opacity = alpha[:, None]
+        hit = torch.addcmul(torch.ones_like(profile), -opacity, profile)
+        vacancy = torch.where(query[..., None] > peak[:, None], 1 - opacity, hit) * hit.rsqrt()
+        samples = vacancy.prod(-1)
+        if level == 0:
+            bracket = bracket & (samples[:, :1] >= 0.5) & (samples[:, -1:] <= 0.5)
+        else:
+            samples = torch.cat((near_sample, samples, far_sample), dim=-1)
+        bin_index = torch.where(samples[:, :8] >= 0.5, positions[:8], 0).amax(-1, keepdim=True)
+        near_sample = samples.gather(-1, bin_index.long())
+        far_sample = samples.gather(-1, bin_index.long() + 1)
+        upper = torch.addcmul(lower, step, bin_index + 1)
+        lower = torch.addcmul(lower, step, bin_index)
+    fraction = _div(near_sample - 0.5, near_sample - far_sample).clamp(0.0, 1.0)
+    return torch.where(bracket, lower * (1 - fraction) + upper * fraction, 0.0)
+
+
+def gggs_median(ordered_peaks, precision, alpha, coarse_depth, ray_length, *, native_cuda=False):
+    radial_peak = ordered_peaks * ray_length
+    inverse_width = precision.sqrt() / ray_length
+    tail = (1 - alpha).prod(-1, keepdim=True)
+    search = stochastic_median_forward if native_cuda else _gggs_radial_search
+    with torch.no_grad():
+        radial_depth = search(radial_peak, inverse_width, alpha, coarse_depth * ray_length, tail)
+    # The depth VJP uses the half-transmittance equation at the sampled root.
+    delta = (radial_depth - radial_peak) * inverse_width
+    envelope = alpha * (-0.5 * delta.square()).exp()
+    log_vacancy = 0.5 * torch.log1p(-envelope)
+    log_vacancy = torch.where(radial_depth > radial_peak, torch.log1p(-alpha) - log_vacancy, log_vacancy)
+    derivative = (0.25 * envelope * delta.abs() * inverse_width / (1 - envelope)).sum(-1, keepdim=True)
+    log_tail = 0.5 * log_vacancy.sum(-1, keepdim=True)
+    correction = (log_tail - log_tail.detach()) / derivative.detach().clamp_min(1e-7)
+    return torch.where(radial_depth > 0, (radial_depth + correction) / ray_length, 0.0)
 
 
 class SurfaceRayRenderer:
@@ -283,16 +608,20 @@ class SurfaceRayRenderer:
 
     def render(self, scene, camera, *, selected=None):
         cfg, mode = self.config, self.mode
+        native_cuda = getattr(cfg, "native_cuda", False)
+        if native_cuda and not scene.means.is_cuda:
+            raise ValueError("surface-rays CUDA compositing requires CUDA scene tensors")
         author_quadric = mode == "qgs" and getattr(cfg, "behavior", "author") == "author"
         author_disk = mode == "2dgs" and getattr(cfg, "behavior", "author") == "author"
         author_solid = mode == "sof" and getattr(cfg, "behavior", "author") == "author"
-        # A near-half incoming transmittance amplifies tiny projection errors
-        # in the SOF log-root. Keep the ray geometry and prefix products in
-        # double precision up to that root, with the model and outputs intact.
-        if author_solid:
+        author_stochastic = mode == "gggs" and getattr(cfg, "behavior", "author") == "author"
+        if author_solid and not native_cuda:
+            # Keep the tensor reference stable across CPU and CUDA near a
+            # half-transmittance crossing, where the logarithm amplifies error.
             camera = camera.to(scene.means.device, dtype=torch.float64)
         rotation = camera.world_to_camera[:3, :3]
-        basis = rotation @ rotation_matrix(scene.quats.to(rotation))
+        quats = scene.quats.to(rotation)
+        basis = rotation @ (_fused_rotation(quats) if author_quadric or author_solid else rotation_matrix(quats))
         center = scene.means.to(rotation) @ rotation.T + camera.world_to_camera[:3, 3]
         physical_center = center
         z = center[:, 2].clamp_min(0.02 if author_quadric else cfg.near)
@@ -316,7 +645,14 @@ class SurfaceRayRenderer:
             if screen.requires_grad:
                 screen.retain_grad()
             center = torch.cat(((screen - pp) * z[:, None] / focal, center[:, 2:]), -1)
-        origin = (-center[:, None, :] @ basis).squeeze(-2)
+            if author_solid:
+                center = physical_center.detach() + (center - center.detach())
+        if author_quadric:
+            x, y, z_local = (-center).split(1, dim=-1)
+            bx, by, bz = basis.unbind(dim=1)
+            origin = torch.addcmul(torch.addcmul(x * bx, y, by), z_local, bz)
+        else:
+            origin = (-center[:, None, :] @ basis).squeeze(-2)
         scales = scene.scales.to(center).abs().clamp_min(1e-8)
         extent = (
             max(cfg.sigma_extent, 3.33) if mode in ("sof", "gggs") else cfg.sigma_extent
@@ -345,10 +681,23 @@ class SurfaceRayRenderer:
             if not author_disk:
                 visible = visible & (center[:, 2] < cfg.far)
         if mode == "gggs":
+            view_limit = 0.65 * focal.new_tensor([camera.width, camera.height]) / focal if author_stochastic else None
             conditional = conditional_gaussians(center, basis, scales, cfg.near,
-                                               training_adjoint=getattr(cfg, "behavior", "author") == "author")
+                                                training_adjoint=author_stochastic, view_limit=view_limit)
+            if author_stochastic:
+                radii, tile_min, tile_max = gggs_tile_bounds(
+                    screen - 0.5, conditional[1], focal, camera.width, camera.height,
+                )
+                visible = (center[:, 2] > cfg.near) & (tile_min < tile_max).all(-1)
+        if author_solid:
+            radii, tile_min, tile_max, visible, solid_footprint = _solid_tile_bounds(
+                center, basis, scales, scene.opacities, screen, focal,
+                camera.width, camera.height, cfg.near,
+            )
+            solid_matrix, solid_linear, solid_constant = _solid_ray_coefficients(center, basis, scales)
+        sort_center = center.norm(dim=-1) if author_stochastic else center[:, 2]
         colors = sh_color(scene.sh, scene.means - camera.origin.to(scene.means), degree=scene.sh_degree)
-        if author_quadric:
+        if author_quadric or author_solid:
             # Subtract the principal point before division so a pixel centered
             # on the optical axis has exactly zero lateral direction.
             fy = (torch.arange(camera.height, device=z.device, dtype=z.dtype) + 0.5 - pp[1]) / focal[1]
@@ -366,7 +715,8 @@ class SurfaceRayRenderer:
         zero_gradient = sum(value[:0].sum() for value in inputs)
         background_maps = torch.cat((background, background.new_zeros(9))) + zero_gradient
         parts = []
-        tile = 16 if author_quadric else cfg.tile_size
+        tile = (SOF_TILE if author_solid else
+                GGGS_TILE if author_stochastic or author_quadric else cfg.tile_size)
         for top in range(0, camera.height, tile):
             row = []
             for left in range(0, camera.width, tile):
@@ -381,6 +731,9 @@ class SurfaceRayRenderer:
                 if author_quadric:
                     live = (visible & (upper[:, 0] > left) & (lower[:, 0] < left + tile)
                             & (upper[:, 1] > top) & (lower[:, 1] < top + tile))
+                elif author_stochastic or author_solid:
+                    cell = tile_min.new_tensor([left // tile, top // tile])
+                    live = visible & ((tile_min <= cell) & (tile_max > cell)).all(-1)
                 ids = live.nonzero().flatten()
                 flat = block.reshape(-1, 3)
                 if not len(ids):
@@ -398,14 +751,24 @@ class SurfaceRayRenderer:
                             midpoint = (lower[ids] + upper[ids]) * 0.5
                             representative = midpoint.maximum(lo).minimum(lo + tile - 1)
                             probe = F.pad((representative - pp) / focal, (0, 1), value=1.0)
-                            local = torch.einsum("ni,nij->nj", probe, basis[ids])
+                            local = _quadric_local_direction(probe, basis[ids])
                             z_rep, _, _, found = quadric_intersection(
                                 origin[ids], local, scene.signed_scales[ids], cfg.near, cfg.far,
-                                cfg.sigma_extent, author_kernel=True, positive=False,
+                                cfg.sigma_extent, author_kernel=True, positive=False, native_cuda=native_cuda,
                             )
                             tile_depth = torch.where(found, z_rep.clamp_min(0), tile_depth)
-                for ray in flat.split(batch):
-                    direction = torch.einsum("pi,nij->pnj", ray, basis[ids])
+                hierarchical_solid = author_solid and native_cuda and len(ids) > 4
+                if hierarchical_solid:
+                    solid_keys = _solid_order_keys(
+                        screen[ids] - 0.5, solid_footprint[ids], solid_matrix[ids], solid_linear[ids],
+                        focal, pp, left, top,
+                    )
+                for chunk_index, ray in enumerate(flat.split(batch)):
+                    if not author_solid:
+                        direction = (
+                            _quadric_local_direction(ray[:, None], basis[ids]) if author_quadric
+                            else torch.einsum("pi,nij->pnj", ray, basis[ids])
+                        )
                     o = origin[ids]
                     s = scales[ids]
                     if mode == "qgs":
@@ -417,6 +780,7 @@ class SurfaceRayRenderer:
                             cfg.far,
                             cfg.sigma_extent,
                             author_kernel=author_quadric,
+                            native_cuda=native_cuda,
                         )
                     elif mode == "2dgs":
                         dz = direction[..., 2]
@@ -439,6 +803,11 @@ class SurfaceRayRenderer:
                             ray, [item[ids] for item in conditional]
                         )
                         valid = (center[ids, 2] > cfg.near).expand_as(depth)
+                    elif author_solid:
+                        depth, cost, normal, precision, linear = _solid_ray(
+                            ray, solid_matrix[ids], solid_linear[ids], solid_constant[ids],
+                        )
+                        valid = torch.ones_like(depth, dtype=torch.bool)
                     else:
                         v, u = direction / s, o / s
                         precision = v.square().sum(-1).clamp_min(1e-12)
@@ -449,9 +818,9 @@ class SurfaceRayRenderer:
                         # the conditional-depth plane at the ray's closest point.
                         normal = -direction / s.square()
                         valid = torch.ones_like(depth, dtype=torch.bool)
-                    if author_disk:
+                    if author_disk or author_solid:
                         valid = valid & (depth >= cfg.near)
-                    elif not author_quadric:
+                    elif not (author_quadric or author_stochastic):
                         valid = valid & (depth > cfg.near) & (depth < cfg.far)
                     if mode == "qgs":
                         valid = valid & (cost <= cfg.sigma_extent**2)
@@ -459,38 +828,44 @@ class SurfaceRayRenderer:
                         valid, scene.opacities[ids] * (-0.5 * cost).exp(), 0.0
                     )
                     alpha = opacity.clamp(max=0.99)
-                    if author_quadric or author_disk:
+                    if author_quadric or author_disk or author_stochastic or author_solid:
                         alpha = opacity + (alpha - opacity).detach()
                     alpha = torch.where(alpha >= 1 / 255, alpha, 0.0)
                     depth = torch.where(valid, depth, 0.0)
                     if author_quadric:
                         order, final_flush = quadric_blend_order(depth, alpha, tile_depth)
                     elif mode in ("2dgs", "gggs"):
-                        order = center[ids, 2].argsort(stable=True).expand_as(depth)
+                        order = sort_center[ids].argsort(stable=True).expand_as(depth)
+                    elif hierarchical_solid:
+                        order = solid_blend_order(depth, alpha, *solid_keys, block.shape[1], chunk_index * batch)
                     else:
                         order = depth.argsort(dim=-1, stable=True)
-                    a, t = alpha.gather(-1, order), depth.gather(-1, order)
-                    a = torch.where((1 - a).cumprod(-1) >= 1e-4, a, 0.0)
-                    remain = (1 - a).cumprod(-1)
-                    weight = F.pad(remain[..., :-1], (1, 0), value=1.0) * a
-                    mass = weight.sum(-1, keepdim=True)
-                    rgb = (weight[..., None] * colors[ids][order]).sum(-2) + remain[
-                        ..., -1:
-                    ] * background
-                    normals = F.normalize(
+                    normals = normal if mode == "gggs" or author_solid else F.normalize(
                         torch.einsum("nij,pnj->pni", basis[ids], normal), dim=-1
                     )
-                    facing = physical_center[ids] if author_disk else ray[:, None]
-                    normals = torch.where(
-                        (normals * facing).sum(-1, keepdim=True) > 0,
-                        -normals,
-                        normals,
-                    )
-                    nsum = (
-                        weight[..., None]
-                        * normals.gather(1, order[..., None].expand(-1, -1, 3))
-                    ).sum(-2)
-                    expected = (weight * t).sum(-1, keepdim=True) / mass.clamp_min(1e-8)
+                    if not (author_stochastic or author_solid):
+                        facing = physical_center[ids] if author_disk else ray[:, None]
+                        normals = torch.where(
+                            (normals * facing).sum(-1, keepdim=True) > 0,
+                            -normals,
+                            normals,
+                        )
+                    a, t = alpha.gather(-1, order), depth.gather(-1, order)
+                    ordered_color = colors[ids][order]
+                    ordered_normals = normals.gather(1, order[..., None].expand(-1, -1, 3))
+                    if native_cuda:
+                        a, remain, weight, rgb, nsum, mass, expected = surface_composite(
+                            a, t, ordered_color, ordered_normals, background,
+                            round_transmittance=author_solid,
+                        )
+                    else:
+                        a = torch.where((1 - a).cumprod(-1) >= 1e-4, a, 0.0)
+                        remain = (1 - a).cumprod(-1)
+                        weight = F.pad(remain[..., :-1], (1, 0), value=1.0) * a
+                        mass = weight.sum(-1, keepdim=True)
+                        rgb = (weight[..., None] * ordered_color).sum(-2) + remain[..., -1:] * background
+                        nsum = (weight[..., None] * ordered_normals).sum(-2)
+                        expected = (weight * t).sum(-1, keepdim=True) / mass.clamp_min(1e-8)
                     # 2DGS uses the last contributor before T crosses one half.
                     before = F.pad(remain[..., :-1], (1, 0), value=1.0) > 0.5
                     positions = torch.arange(a.shape[-1], device=a.device)
@@ -508,15 +883,19 @@ class SurfaceRayRenderer:
                         median = torch.where(shared & (last >= 0), median.detach() + (tail_depth - tail_depth.detach()), median)
                     surface_alpha = mass
                     extent_penalty = mass * 0.0
-                    if mode == "sof":
-                        # Close to T=0.5 one float32 ulp can materially shift
-                        # the log-root. Retain precision through the product.
+                    if author_solid:
+                        before = F.pad(remain[..., :-1], (1, 0), value=1.0)
+                        median, surface_alpha, extent_penalty = _author_solid_maps(
+                            t, precision.gather(-1, order), linear.gather(-1, order),
+                            solid_constant[ids][order], scene.opacities[ids][order],
+                            a, before, last, median, cfg.near * cfg.far / (cfg.far - cfg.near),
+                            native_cuda=native_cuda,
+                        )
+                        rendered = median
+                    elif mode == "sof":
                         before = F.pad(remain[..., :-1], (1, 0), value=1.0)
                         ordered_precision = precision.gather(-1, order)
-                        median, surface_alpha = sorted_solid_depth(
-                            t, ordered_precision, a, before, median,
-                            peak_adjoint=getattr(cfg, "behavior", "author") == "author",
-                        )
+                        median, surface_alpha = sorted_solid_depth(t, ordered_precision, a, before, median)
                         median, surface_alpha = median.to(t), surface_alpha.to(t)
                         half_width = (
                             (
@@ -538,9 +917,9 @@ class SurfaceRayRenderer:
                         ).sum(-1, keepdim=True)
                         rendered = median
                     elif mode == "gggs":
-                        if getattr(cfg, "behavior", "author") == "author":
+                        if author_stochastic:
                             median = gggs_median(t, precision.gather(-1, order), a, median,
-                                                 ray.norm(dim=-1, keepdim=True))
+                                                  ray.norm(dim=-1, keepdim=True), native_cuda=native_cuda)
                         else:
                             median = surface_quantile(
                                 depth, precision, alpha, mode, cfg.near, cfg.far

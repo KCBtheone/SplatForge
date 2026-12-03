@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from ..providers.torch.gaussian.reference import rotation_matrix
-from .methods.surface_rays import conditional_gaussians, conditional_ray, gggs_median
+from .methods.surface_rays import GGGS_TILE, conditional_gaussians, conditional_ray, gggs_median, gggs_tile_bounds
 from .multiview import sample_image, surface_neighbors
 
 
@@ -32,33 +32,32 @@ def sample_solid(scene, camera, target_points, event_budget):
     visible = torch.where(center[:, 2] > .2)[0]
     if not alive.any() or len(visible) == 0:
         return depth_map.expand_as(target).reshape(shape), torch.zeros_like(alive).reshape(shape[:-1])
-    sorted_ids = visible[center[visible, 2].argsort(stable=True)]
+    sorted_ids = visible[center[visible].norm(dim=-1).argsort(stable=True)]
     basis = view[:3, :3] @ rotation_matrix(scene.quats[sorted_ids])
     widths = scene.scales[sorted_ids].clamp_min(1e-8)
-    params = conditional_gaussians(center[sorted_ids], basis, widths, .2, training_adjoint=True)
-    opacity = scene.opacities[sorted_ids]
-    # Axis-aligned bounds of the projected Gaussian's 1/255 opacity support.
-    uv, footprint = params[:2]
     focal, pp = K.diag()[:2], K[:2, 2]
+    view_limit = 0.65 * focal.new_tensor([camera.width, camera.height]) / focal
+    params = conditional_gaussians(center[sorted_ids], basis, widths, .2,
+                                   training_adjoint=True, view_limit=view_limit)
+    opacity = scene.opacities[sorted_ids]
+    uv, footprint = params[:2]
     center_xy = uv * focal + pp
-    width, shear, height = footprint.unbind(-1)
-    diagonal = torch.stack((width.square(), shear.square() + height.square()), dim=-1)
-    radius = (diagonal * (2 * (255 * opacity).clamp_min(1.).log())[:, None]).clamp_min(0.).sqrt() * focal
-    lower, upper = center_xy - radius, center_xy + radius
+    _, lower, upper = gggs_tile_bounds(center_xy, footprint, focal, camera.width, camera.height)
     indices = alive.nonzero().flatten()
-    tile_coords = (pixels[indices].detach() / 16).long()
-    tile_count_x = (camera.width + 15) // 16
+    tile_coords = ((pixels[indices].detach() + 0.5) / GGGS_TILE).long()
+    tile_count_x = (camera.width + GGGS_TILE - 1) // GGGS_TILE
     tile_id = tile_coords[:, 1] * tile_count_x + tile_coords[:, 0]
     for tile in tile_id.unique().tolist():
-        corner = pixels.new_tensor([tile % tile_count_x, tile // tile_count_x]) * 16
-        rows = ((upper >= corner) & (lower < corner + 16)).all(-1)
+        cell = pixels.new_tensor([tile % tile_count_x, tile // tile_count_x])
+        rows = ((upper > cell) & (lower <= cell)).all(-1)
         subset = torch.where(rows)[0]
         if not len(subset):
             continue
         local_parameters = tuple(item[subset] for item in params)
         for selected in indices[tile_id == tile].split(max(1, event_budget // len(subset))):
             cost, peak, precision, _ = conditional_ray(ray[selected], local_parameters)
-            alpha = (opacity[subset] * (-.5 * cost).exp()).clamp_max(.99)
+            opacity_at_pixel = opacity[subset] * (-.5 * cost).exp()
+            alpha = opacity_at_pixel + (opacity_at_pixel.clamp_max(.99) - opacity_at_pixel).detach()
             alpha = torch.where(alpha >= 1 / 255, alpha, 0.)
             remaining = (1 - alpha).cumprod(-1)
             alpha = torch.where(remaining >= 1e-4, alpha, 0.)

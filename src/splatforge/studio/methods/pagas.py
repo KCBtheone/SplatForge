@@ -36,6 +36,7 @@ class PAGaSTrainConfig:
 class PAGaSRenderConfig:
     backend: str = "pixel-gaussians"
     projection: str = "studio"
+    native_cuda: bool = False
 
 
 @dataclass
@@ -82,6 +83,10 @@ class PAGaSConfig:
             raise ValueError("Unsupported PAGaS training device")
         if self.render.backend not in ("pixel-gaussians", "pagas-gsplat"):
             raise ValueError("Unknown PAGaS renderer")
+        if self.render.native_cuda and (
+            self.render.backend != "pixel-gaussians" or self.train.device.split(":")[0] != "cuda"
+        ):
+            raise ValueError("PAGaS render.native_cuda requires pixel-gaussians and train.device=cuda")
         if self.render.backend == "pixel-gaussians" and self.render.projection != "studio":
             raise ValueError("pixel-gaussians uses the Studio projection")
         if self.render.projection not in ("studio", "upstream"):

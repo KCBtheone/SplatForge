@@ -29,9 +29,11 @@ def _depth_loss(prediction, target, radius, cutoff):
 
 
 class JointScene(GaussianScene):
-    def __init__(self, points, colors, config, n_views, *, legacy=False, fourier=False):
+    def __init__(self, points, colors, config, n_views, *, legacy=False, fourier=False, native_cuda=False):
         self.legacy = legacy
         self.fourier = fourier or legacy
+        if native_cuda and self.fourier:
+            raise ValueError("GSDF CUDA grid kernels require the scaffold-grid architecture")
         self.offsets_per_anchor = 4 if legacy else 10
         if not legacy:
             cells, assignment = torch.unique((points / 0.001).round(), dim=0, return_inverse=True)
@@ -68,7 +70,9 @@ class JointScene(GaussianScene):
             ).to(points)
             feature_count = 16
         else:
-            self.encoding = ProgressiveGrid(config.geometry_profile, config.hash_log2_size).to(points)
+            self.encoding = ProgressiveGrid(
+                config.geometry_profile, config.hash_log2_size, native_cuda=native_cuda
+            ).to(points)
             self.geometry = sphere_network(self.encoding.channels).to(points)
             feature_count = 64
         self.appearance_sdf = nn.Sequential(
@@ -229,16 +233,21 @@ class JointPipeline(GaussianPipeline):
 
     def make_model(self, points, colors):
         architecture = self.config.model.architecture
-        return JointScene(points, colors, self.config.model, len(self.data.frames),
-                          legacy=architecture == "legacy-fourier", fourier=architecture != "scaffold-grid")
+        return JointScene(
+            points, colors, self.config.model, len(self.data.frames),
+            legacy=architecture == "legacy-fourier", fourier=architecture != "scaffold-grid",
+            native_cuda=self.config.render.native_cuda,
+        )
 
     def load_state_dict(self, state):
         legacy = "anchor_mlp.0.weight" in state["model"]
         fourier = "encoding.tables.0" not in state["model"]
         if self.model.legacy != legacy or self.model.fourier != fourier:
             points = state["model"]["params.means"].to(self.model.device)
-            self.model = JointScene(points, torch.zeros_like(points), self.config.model,
-                                    len(self.data.frames), legacy=legacy, fourier=fourier)
+            self.model = JointScene(
+                points, torch.zeros_like(points), self.config.model, len(self.data.frames),
+                legacy=legacy, fourier=fourier, native_cuda=self.config.render.native_cuda,
+            )
         self.config.model.architecture = (
             "legacy-fourier" if legacy else "scaffold-fourier" if fourier else "scaffold-grid"
         )

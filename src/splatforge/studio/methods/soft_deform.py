@@ -44,7 +44,7 @@ def _patch(uv):
 
 
 class Atlas:
-    def __init__(self, samples, faces):
+    def __init__(self, samples, faces, *, device="cpu"):
         span = np.linalg.norm(np.ptp(samples, axis=0))
         if span <= 0:
             raise ValueError("Source surface has no extent")
@@ -88,8 +88,20 @@ class Atlas:
             height = np.linalg.lstsq(A, uvh[:, 2], rcond=None)[0]
             coeff.append(height)
         self.height = np.stack(coeff)
+        self._cuda_charts = None
+        if device != "cpu":
+            import torch
+
+            self._cuda_charts = tuple(
+                torch.as_tensor(array, device=device, dtype=torch.float64).contiguous()
+                for array in (self.center, self.frames, self.height)
+            )
 
     def basis(self, points):
+        if self._cuda_charts is not None:
+            from ..native_kernels import chart_basis
+
+            return chart_basis(points, *self._cuda_charts, self.radius)
         rel = points[:, None] - self.center
         q = np.linalg.norm(rel, axis=-1) / self.radius
         w = np.maximum(1 - q, 0) ** 4 * (1 + 4 * q)
@@ -176,7 +188,11 @@ def build(config, destination):
     affine = np.column_stack((np.ones(len(controls)), controls))
     if np.linalg.matrix_rank(affine) != 4:
         raise ValueError("Controls must span three dimensions")
-    atlas = Atlas(*_surface(config.data, (ply, p, logs, rotation), config.train.device))
+    chart_device = config.train.device if config.render.native_cuda else "cpu"
+    atlas = Atlas(
+        *_surface(config.data, (ply, p, logs, rotation), config.train.device),
+        device=chart_device,
+    )
     axes = rotation * np.exp(logs)[:, None]
     x, volume, weight = _sites(
         config.data, p, logs, ply["vertex"].data["opacity"], controls
@@ -322,7 +338,7 @@ def _sh_basis(directions, degree):
     return np.concatenate(columns, -1)[:, :total].reshape(*directions.shape[:-1], total)
 
 
-def edit(source, operator, target, output):
+def edit(source, operator, target, output, *, device="cpu"):
     from .softgs import _color_rotation
 
     ply, p, logs, old_frame = _model(source)
@@ -347,9 +363,15 @@ def edit(source, operator, target, output):
         if controls.shape != data["source"].shape:
             raise ValueError("Target control count must match the source")
         delta = controls - data["source"]
-        moved = p + data["influence"] @ delta
-        jac = np.eye(3) + np.einsum("nkx,ky->nyx", data["gradient"], delta)
-        support = np.eye(3) + np.einsum("nkx,ky->nyx", data["support"], delta)
+        influence, gradient, support_gradient = (data[key] for key in ("influence", "gradient", "support"))
+        if device == "cpu":
+            moved = p + influence @ delta
+            jac = np.eye(3) + np.einsum("nkx,ky->nyx", gradient, delta)
+            support = np.eye(3) + np.einsum("nkx,ky->nyx", support_gradient, delta)
+        else:
+            from ..native_kernels import apply_controls
+
+            moved, jac, support = apply_controls(p, influence, gradient, support_gradient, delta, device)
     for matrices in (jac, support):
         if (
             not np.isfinite(matrices).all()

@@ -13,6 +13,7 @@ class SurfaceRenderConfig(RenderConfig):
     behavior: str = "author"
     depth_ratio: float = 0.0
     filter_3d: bool = False
+    native_cuda: bool = False
 
 
 @dataclass
@@ -32,6 +33,8 @@ class SurfaceConfig(StudioConfig):
         super().validate()
         if self.render.behavior not in ("author", "preview"):
             raise ValueError("surface-rays behavior must be author or preview")
+        if self.render.native_cuda and self.train.device.split(":")[0] != "cuda":
+            raise ValueError("render.native_cuda requires train.device=cuda")
         if (
             self.render.backend != "surface-rays"
             or not 0 <= self.render.depth_ratio <= 1
