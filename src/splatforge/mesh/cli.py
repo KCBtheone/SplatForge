@@ -28,12 +28,15 @@ def main(argv=None):
     p.add_argument('--recipe',choices=('default','native-local'),default='default')
     p.add_argument('--pre-cut-offset',type=float,default=0.)
     args=p.parse_args(argv)
-    if not args.audit_only and args.output is None:p.error('--output is required for finishing')
+    if not args.audit_only and args.output is None:
+        p.error('--output is required for finishing')
     if args.output is not None and (args.output.resolve()==args.input.resolve() or args.output.exists()):
         p.error('choose a new output path; input and previous outputs are preserved')
     m=read_mesh(args.input)
     if args.audit_only:
-        report=audit(m,intersection_backend=args.intersection_backend);print(json.dumps(report,indent=2));return 0 if report['passed'] else 1
+        report=audit(m,intersection_backend=args.intersection_backend)
+        print(json.dumps(report,indent=2))
+        return 0 if report['passed'] else 1
     config=FinishConfig(cut_normal=tuple(args.cut_normal),cut_offset=args.cut_offset,keep_largest=not args.keep_all_components,
         repair=not args.no_repair,repair_face_budget=args.repair_face_budget,target_faces=args.target_faces,
         clean_invalid_faces=args.clean_faces,split_disconnected_fans=args.split_fans,
@@ -55,10 +58,12 @@ def main(argv=None):
         p.exit(1,str(exc)+'\n')
     write_mesh(args.output,result)
     actual=audit(read_mesh(args.output),intersection_backend=args.intersection_backend)
-    report['actual_file_audit']=actual;report['config']=asdict(config)
+    report['actual_file_audit']=actual
+    report['config']=asdict(config)
     args.output.with_suffix(args.output.suffix+'.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
     print(json.dumps(report,indent=2))
     return 0 if actual['passed'] else 1
 
 
-if __name__=='__main__':raise SystemExit(main())
+if __name__=='__main__':
+    raise SystemExit(main())

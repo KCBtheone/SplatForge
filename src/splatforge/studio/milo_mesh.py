@@ -48,14 +48,14 @@ class PivotMesh:
     source_edges: torch.Tensor
 
 
-def gaussian_pivots(means, quaternions, log_scales, *, pivot_ids=None):
+def gaussian_pivots(means, quaternions, log_scales, *, pivot_ids=None, radius_factor=1.):
     """Eq. (1), center then eight (+/-1)^3 box corners, in world coordinates."""
     if means.ndim != 2 or means.shape[1] != 3 or quaternions.shape != (len(means), 4) or log_scales.shape != means.shape:
         raise ValueError("expected N Gaussian means, wxyz quaternions and raw log-scales")
     if pivot_ids is not None:
         means, quaternions, log_scales = (x[pivot_ids] for x in (means, quaternions, log_scales))
     box = means.new_tensor([(0., 0., 0.), *product((-1., 1.), repeat=3)])
-    local = log_scales.exp()[:, None, :] * box[None, :, :]
+    local = log_scales.exp()[:, None, :] * (radius_factor * box[None, :, :])
     rotated = torch.einsum("nij,nkj->nki", rotation_matrix(quaternions), local)
     return means[:, None, :] + rotated
 
@@ -70,7 +70,7 @@ def triangulate_pivots_scipy_cpu_reference(points):
     return torch.as_tensor(cells, dtype=torch.long, device=points.device)
 
 
-def marching_tetrahedra(points, cells, signed_values):
+def marching_tetrahedra(points, cells, signed_values, *, edge_reach=None):
     """Eq. (2), unique shared edges and outward-facing triangles.
 
     Negative values are inside. Zero is on the exterior side of a crossing;
@@ -89,16 +89,26 @@ def marching_tetrahedra(points, cells, signed_values):
     cells, signs = cells[active], signs[active]
     edges = cells[:, torch.tensor(_EDGES, device=cells.device)]
     crossing = inside[edges[..., 0]] != inside[edges[..., 1]]
-    shared, inverse = torch.unique(edges[crossing].sort(-1).values, dim=0, return_inverse=True)
+    pairs = edges[crossing].sort(-1).values
+    shared, inverse = torch.unique(pairs, dim=0, return_inverse=True)
     f0, f1 = signed_values[shared[:, 0]], signed_values[shared[:, 1]]
     p0, p1 = points[shared[:, 0]], points[shared[:, 1]]
     vertices = (f0[:, None] * p1 - f1[:, None] * p0) / (f0 - f1)[:, None]
+    exact = (f0 == 0) | (f1 == 0)
+    pinned = bool(exact.any())
+    if pinned:
+        # On a topology change the crossing follows the grid site directly.
+        site = torch.where(f0 == 0, shared[:, 0], shared[:, 1])
+        vertices = torch.where(exact[:, None], points[site], vertices)
     edge_indices = cells.new_full((len(cells), 6), -1)
     edge_indices[crossing] = inverse
     mask = (signs.to(torch.long) * cells.new_tensor([1, 2, 4, 8])).sum(-1)
     cases = cells.new_tensor(_FACES)[mask]
     faces = edge_indices.gather(1, cases.clamp_min(0)).reshape(-1, 3)
     valid_faces = cases.reshape(-1, 3)[:, 0] >= 0
+    if edge_reach is not None:
+        supported = (p0 - p1).norm(dim=-1) <= edge_reach[shared].sum(-1)
+        valid_faces &= supported[faces].all(-1)
     faces = faces[valid_faces]
     # Select winding using the inside-to-outside direction of each tetrahedron.
     sites = points[cells]
@@ -110,12 +120,29 @@ def marching_tetrahedra(points, cells, signed_values):
     normal = torch.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0], dim=-1)
     flip = (normal * outward).sum(-1) < 0
     faces = torch.where(flip[:, None], faces[:, [0, 2, 1]], faces)
+    if pinned:
+        # Length filtering used the original edges. Now weld all surviving
+        # intersections that land on the same site.
+        on_level, site_ids = torch.unique(site[exact], return_inverse=True)
+        redirect = torch.arange(len(shared), device=cells.device)
+        redirect[exact] = len(shared) + site_ids
+        faces = redirect[faces[normal.ne(0).any(-1)]]
+        used, compact = torch.unique(faces.reshape(-1), return_inverse=True)
+        faces = compact.reshape(-1, 3)
+        vertices = torch.cat((vertices, points[on_level]))[used]
+        shared = torch.cat((shared, on_level[:, None].expand(-1, 2)))[used]
     return PivotMesh(vertices, faces, shared)
 
 
-def gaussian_pivot_mesh(means, quaternions, log_scales, raw_sdf, cells, *, pivot_ids=None):
+def gaussian_pivot_mesh(means, quaternions, log_scales, raw_sdf, cells, *, pivot_ids=None,
+                        radius_factor=1., filter_large_edges=False):
     """Full continuous chain; independent raw SDF has nine entries per pivot."""
-    pivots = gaussian_pivots(means, quaternions, log_scales, pivot_ids=pivot_ids)
+    pivots = gaussian_pivots(means, quaternions, log_scales, pivot_ids=pivot_ids, radius_factor=radius_factor)
     if raw_sdf.shape != pivots.shape[:2]:
         raise ValueError("nine independently learnable raw SDF values required per selected Gaussian")
-    return marching_tetrahedra(pivots.reshape(-1, 3), cells, raw_sdf.tanh().reshape(-1))
+    points = pivots.reshape(-1, 3)
+    reach = None
+    if filter_large_edges:
+        widths = log_scales if pivot_ids is None else log_scales[pivot_ids]
+        reach = (widths.exp().amax(-1) * (2 * radius_factor)).repeat_interleave(9)
+    return marching_tetrahedra(points, cells, raw_sdf.tanh().reshape(-1), edge_reach=reach)

@@ -14,7 +14,7 @@ native CUDA extension.
 Install PyTorch first. From this directory:
 
 ```bash
-python -m pip install 'setuptools>=69' wheel
+python -m pip install 'setuptools>=77' wheel
 python -m pip install --no-deps --no-build-isolation -e .
 python -m unittest discover -s tests -v
 ```
@@ -31,6 +31,8 @@ the CUDA toolchain. Build errors are reported by the installer.
 
 `SPEC.md` defines tensor semantics and gradient boundaries.
 `SOURCE_POLICY.md` records permitted and excluded implementation inputs.
+`LICENSE` describes the PolyForm terms for SplatForge's code and the Apache-2.0
+terms for gsplat-derived portions of the rasterizer.
 `NOTICE` preserves the Unbiased paper attribution. The public source snapshot
 contains original Python/CUDA source and synthetic tests. It excludes private
 scan data, customer deliveries, model checkpoints, experiment records, and

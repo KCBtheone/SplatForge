@@ -4,12 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "splatforge"
-version = "0.0.1a3"
+version = "0.1.1"
 description = "An operator-first research prototype for geometry-oriented Gaussian Splatting"
 readme = "README.md"
 requires-python = ">=3.10"
-license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE"]
+license = "PolyForm-Noncommercial-1.0.0 AND Apache-2.0"
+license-files = [
+  "LICENSE",
+  "LICENSES/Apache-2.0.txt",
+  "LICENSES/PolyForm-Noncommercial-1.0.0.txt",
+  "NOTICE",
+  "THIRD_PARTY.md",
+]
 keywords = ["gaussian-splatting", "geometry", "reconstruction", "pytorch", "operators"]
 classifiers = [
   "Development Status :: 3 - Alpha",
@@ -25,7 +31,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8.0", "numpy>=1.24", "scipy>=1.10", "Pillow>=10", "plyfile>=1.0"]
-studio = ["numpy>=1.24", "scipy>=1.10", "Pillow>=10"]
+studio = ["numpy>=1.24", "scipy>=1.10", "Pillow>=10", "plyfile>=1.0"]
 ambisur-tnt = ["plyfile>=1.0"]
 mesh = ["open3d>=0.18"]
 geometry = ["numpy>=1.24", "scipy>=1.10"]
@@ -35,7 +41,7 @@ gsplat-radegs = ["gsplat @ git+https://github.com/Mollylulu/gsplat_radegs.git@23
 [project.urls]
 Repository = "https://github.com/KCBtheone/SplatForge"
 Issues = "https://github.com/KCBtheone/SplatForge/issues"
-Documentation = "https://github.com/KCBtheone/SplatForge/blob/v0.0.1a3/docs/studio/PUBLIC_GUIDE.md"
+Documentation = "https://github.com/KCBtheone/SplatForge/blob/HEAD/docs/studio/PUBLIC_GUIDE.md"
 
 [project.scripts]
 splatforge = "splatforge.studio.cli:main"
@@ -47,6 +53,9 @@ sf-mesh = "splatforge.mesh.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.data-files]
+"share/splatforge" = ["provenance/surface_methods.json", "docs/studio/PUBLIC_GUIDE.md"]
 
 [tool.setuptools.package-data]
 "splatforge.providers.torch.testing" = ["*.implementation.yaml"]

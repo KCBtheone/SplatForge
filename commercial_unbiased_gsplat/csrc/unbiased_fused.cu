@@ -1,5 +1,5 @@
-// Independently written fused ray/surfel depth kernels.
-// Equations: SPEC.md only. Apache-2.0. No Unbiased_Surfel or PGSR source.
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Fused ray and surfel depth kernels implementing the equations in SPEC.md.
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>

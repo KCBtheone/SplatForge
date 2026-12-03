@@ -1,6 +1,6 @@
 """Explicit semantic roles for two unchanged native reconstruction families.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 Semantic hair/body roles do not change a family's representation or geometry.
 """
 import numpy as np

@@ -1,9 +1,9 @@
-"""Reusable finishing recipe above the mesh operations; no client paths."""
+"""Finish triangle meshes with clipping, repair, and remeshing operations."""
 from dataclasses import dataclass
 import time
 from .processing import (
     GeometryError, audit, clip_plane, fill_holes, largest_component, orient,
-    refine_face_count, repair_self_intersections, self_intersections,
+    refine_face_count, repair_self_intersections,
     clean_faces, split_vertex_fans,
     repair_contact_stars, TriangleMesh,
     _count_operation,
@@ -52,18 +52,24 @@ def finish_mesh(mesh, config=FinishConfig()):
         raise ValueError('unknown repair strategy')
     if config.pre_cut_offset is not None or config.shift_base_to_origin:
         raise ValueError('two-plane/base-origin options require the native_local strategy')
-    stages=[];start=time.perf_counter()
+    stages=[]
+    start=time.perf_counter()
 
     def stage(name, operation):
         nonlocal mesh
         tick=time.perf_counter()
-        try: mesh=operation(mesh)
-        except GeometryError as exc: raise GeometryError(f'{name}: {exc}',candidate=exc.candidate,report=exc.report) from exc
+        try:
+            mesh=operation(mesh)
+        except GeometryError as exc:
+            raise GeometryError(f'{name}: {exc}',candidate=exc.candidate,report=exc.report) from exc
         stages.append({'stage':name,'seconds':time.perf_counter()-tick,'vertices':len(mesh.vertices),'faces':len(mesh.faces)})
 
-    if config.clean_invalid_faces: stage('clean_invalid_faces',lambda m:clean_faces(m)[0])
-    if config.split_disconnected_fans: stage('split_disconnected_fans',split_vertex_fans)
-    if config.keep_largest: stage('largest_component',largest_component)
+    if config.clean_invalid_faces:
+        stage('clean_invalid_faces',lambda m:clean_faces(m)[0])
+    if config.split_disconnected_fans:
+        stage('split_disconnected_fans',split_vertex_fans)
+    if config.keep_largest:
+        stage('largest_component',largest_component)
     stage('consistent_orientation',lambda m:orient(m,outward=False))
     if config.cut_offset is not None:
         if config.clip_backend == 'cuda':
@@ -77,7 +83,8 @@ def finish_mesh(mesh, config=FinishConfig()):
             stages[-1].update(cuda_timing)
         else:
             stage('clip_cap',lambda m:clip_plane(m,config.cut_normal,config.cut_offset))
-        if config.keep_largest: stage('largest_after_clip',largest_component)
+        if config.keep_largest:
+            stage('largest_after_clip',largest_component)
     stage('boundary_patches',lambda m:fill_holes(m,check=False,method=config.hole_method,max_edges=config.max_hole_edges))
     # One full check also decides whether repair is needed. Reuse it when no
     # geometry changes afterward instead of searching every triangle pair twice.
@@ -93,7 +100,8 @@ def finish_mesh(mesh, config=FinishConfig()):
         if len(mesh.faces)<config.target_faces:
             stage('surface_preserving_refinement',lambda m:refine_face_count(m,config.target_faces))
             report=None
-    if report is None: report=audit(mesh,intersection_backend=config.intersection_backend)
+    if report is None:
+        report=audit(mesh,intersection_backend=config.intersection_backend)
     if not report['passed'] or (config.keep_largest and report['components']!=1):
         raise GeometryError(f'finishing failed: {report}')
     return mesh,{'stages':stages,'geometry':report,'total_seconds':time.perf_counter()-start}
@@ -111,7 +119,11 @@ def _finish_native_local(mesh, config):
     import numpy as np
     if config.pre_cut_offset is None or config.cut_offset is None or not config.repair:
         raise ValueError('native_local requires two cut planes and repair enabled')
-    stages = []; started = time.perf_counter(); prefix_status = {}; contact_status = {}; geometric_status = {}
+    stages = []
+    started = time.perf_counter()
+    prefix_status = {}
+    contact_status = {}
+    geometric_status = {}
     def stage(name, operation):
         nonlocal mesh
         tick = time.perf_counter()
@@ -190,7 +202,8 @@ def _finish_native_local(mesh, config):
             max_removed_faces=config.repair_face_budget, max_hole_edges=config.max_hole_edges,
             intersection_backend=config.intersection_backend, geometric_contacts=True))
     if config.shift_base_to_origin:
-        normal = np.asarray(config.cut_normal, float); normal /= np.linalg.norm(normal)
+        normal = np.asarray(config.cut_normal, float)
+        normal /= np.linalg.norm(normal)
         stage('base_to_origin', lambda m: TriangleMesh(np.ascontiguousarray(m.vertices-normal*config.cut_offset), m.faces))
     # The final clip and coordinate translation occur after the earlier contact
     # pass. Check that retained domain before changing its triangle count.

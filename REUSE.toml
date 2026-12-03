@@ -4,5 +4,17 @@ version = 1
 path = ["**"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 SplatForge contributors"
-SPDX-License-Identifier = "Apache-2.0"
+SPDX-License-Identifier = "PolyForm-Noncommercial-1.0.0"
+
+[[annotations]]
+path = [
+  "commercial_unbiased_gsplat/csrc/rasterize_unbiased_aux.cu",
+  "src/splatforge/studio/native_source/csrc/rasterize_unbiased_aux.cu",
+]
+precedence = "override"
+SPDX-FileCopyrightText = [
+  "2026 SplatForge contributors",
+  "2023 The Nerfstudio Team and contributors",
+]
+SPDX-License-Identifier = "PolyForm-Noncommercial-1.0.0 AND Apache-2.0"
 

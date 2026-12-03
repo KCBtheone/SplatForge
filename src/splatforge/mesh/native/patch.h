@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Minimum-area combinatorial triangulation of a 3D boundary, O(n^3)/O(n^2).
 // Explicit bounded provider for folded nonplanar loops; never claims embedding.
 static py::array_t<int64_t> patch_native(VA vv,py::array_t<int64_t,py::array::c_style> loop,FA forbidden,int limit){

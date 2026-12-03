@@ -1,6 +1,6 @@
 """Opt-in physically ordered Surfel image formation, initially a prototype.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 Projection/SH evaluation remain the permitted gsplat caller's responsibility.
 The same uncapped per-query ray sequence forms primary RGB/alpha/raw normals
 and the existing corrected-depth/front-convergence auxiliaries.
@@ -142,14 +142,21 @@ def physical_primary_rasterizer(original, *, midpoint, terminal, front, quarter)
     pixel_original=original.__globals__.get('rasterize_to_pixels_2dgs')
     if not callable(pixel_original) or 'rasterize_to_pixels_2dgs' not in original.__code__.co_names:
         raise RuntimeError('Physical primary pixel callback contract unavailable')
-    signature=inspect.signature(pixel_original);state={}
+    signature=inspect.signature(pixel_original)
+    state={}
     def pixels(*args,**kwargs):
-        bound=signature.bind(*args,**kwargs);bound.apply_defaults();values=bound.arguments
+        bound=signature.bind(*args,**kwargs)
+        bound.apply_defaults()
+        values=bound.arguments
         if (values.get('packed',False) or values.get('absgrad',False) or values.get('distloss',False)
                 or values.get('backgrounds') is not None or values.get('masks') is not None):
             raise ValueError('Physical primary requires unpacked RGB without native background/mask/absgrad/distloss')
-        if state:raise RuntimeError('Physical primary expected exactly one pixel invocation')
-        means=values['means2d'];width=values['image_width'];height=values['image_height'];tile=values['tile_size']
+        if state:
+            raise RuntimeError('Physical primary expected exactly one pixel invocation')
+        means=values['means2d']
+        width=values['image_width']
+        height=values['image_height']
+        tile=values['tile_size']
         if means.ndim!=3 or means.shape[0]!=1:
             raise ValueError('Physical primary requires exactly one unpacked camera')
         fields=[values[key].reshape(-1,*shape).contiguous() for key,shape in
@@ -161,38 +168,54 @@ def physical_primary_rasterizer(original, *, midpoint, terminal, front, quarter)
             midpoint=midpoint,terminal=terminal,front=front,quarter=quarter,
             screen=values['densify'].reshape(-1,2))
         state['ordered']=result
-        rgb=result.rgb.reshape(1,height,width,3);alpha=result.alpha.reshape(1,height,width,1)
+        rgb=result.rgb.reshape(1,height,width,3)
+        alpha=result.alpha.reshape(1,height,width,1)
         normals=result.normals.reshape(1,height,width,3)
         unused=result.depth.new_zeros((1,height,width,1))
         return rgb,alpha,normals,unused,result.depth.reshape(1,height,width,1)
-    namespace=dict(original.__globals__);namespace['rasterize_to_pixels_2dgs']=pixels
+    namespace=dict(original.__globals__)
+    namespace['rasterize_to_pixels_2dgs']=pixels
     scoped=FunctionType(original.__code__,namespace,original.__name__,original.__defaults__,original.__closure__)
-    update_wrapper(scoped,original);scoped.__kwdefaults__=original.__kwdefaults__
+    update_wrapper(scoped,original)
+    scoped.__kwdefaults__=original.__kwdefaults__
     return scoped,state
 
 
 def physical_order_reference(means, rays, colors, opacity, normals, offsets,
                              ids, pixels, width, height, tile, *, midpoint=True,
                              terminal=True, front=True, quarter=1., sequence=None):
-    """Independent small-fixture autograd math; never an image-scale fallback.
+    """Compute physical ray order and depth gradients for selected pixels.
 
-    Optional sequence fixes native order/admission ONLY for real-field VJP
-    comparisons. Independent tiny fixtures qualify sorting and admission too.
-    Geometry keeps the original current-only midpoint VJP, first anchor,
-    detached-G convergence and deeper-endpoint factor1.25.
+    Pass a hit sequence to use the native renderer's ordering and visibility.
+    The midpoint gradient flows through the current hit. Convergence uses
+    the first anchor, detached weights, and a factor of 1.25 for deeper hits.
     """
-    rgb_out=[];alpha_out=[];normal_out=[];depth_out=[];valid_out=[];conv_out=[];selected_out=[]
+    rgb_out=[]
+    alpha_out=[]
+    normal_out=[]
+    depth_out=[]
+    valid_out=[]
+    conv_out=[]
+    selected_out=[]
     tw=(width+tile-1)//tile
     for q,pixel in enumerate(pixels.detach().cpu().tolist()):
-        x=pixel%width+.5;y=pixel//width+.5;t=(int(y)//tile)*tw+int(x)//tile
-        lo=int(offsets.reshape(-1)[t]);hi=int(offsets.reshape(-1)[t+1]) if t+1<offsets.numel() else ids.numel()
+        x=pixel%width+.5
+        y=pixel//width+.5
+        t=(int(y)//tile)*tw+int(x)//tile
+        lo=int(offsets.reshape(-1)[t])
+        hi=int(offsets.reshape(-1)[t+1]) if t+1<offsets.numel() else ids.numel()
         gid=ids[lo:hi].long() if sequence is None else sequence[q].to(device=means.device,dtype=torch.long)
-        h=rays[gid];m=means[gid]
-        hu=x*h[:,2]-h[:,0];hv=y*h[:,2]-h[:,1]
-        cross=torch.linalg.cross(hu,hv,dim=-1);safe=torch.where(cross[:,2]!=0,cross[:,2],1.)
+        h=rays[gid]
+        m=means[gid]
+        hu=x*h[:,2]-h[:,0]
+        hv=y*h[:,2]-h[:,1]
+        cross=torch.linalg.cross(hu,hv,dim=-1)
+        safe=torch.where(cross[:,2]!=0,cross[:,2],1.)
         uv=cross[:,:2]/safe[:,None]
-        rho3=uv.square().sum(-1);rho2=2*(m-m.new_tensor([x,y])).square().sum(-1)
-        G=(-.5*torch.minimum(rho3,rho2)).exp();a=(opacity[gid]*G).clamp(max=.999)
+        rho3=uv.square().sum(-1)
+        rho2=2*(m-m.new_tensor([x,y])).square().sum(-1)
+        G=(-.5*torch.minimum(rho3,rho2)).exp()
+        a=(opacity[gid]*G).clamp(max=.999)
         d=torch.where(rho3<=rho2,(uv*h[:,2,:2]).sum(-1)+h[:,2,2],h[:,2,2])
         if sequence is None:
             keep=(cross[:,2]!=0)&torch.isfinite(G)&torch.isfinite(d)&(a.detach()>=1/255)
@@ -200,18 +223,34 @@ def physical_order_reference(means, rays, colors, opacity, normals, offsets,
             select=torch.nonzero(keep,as_tuple=False).flatten()[order]
             post=(1-a.detach()[select]).cumprod(0)
             select=select[post>1e-4]
-            gid=gid[select];G=G[select];a=a[select];d=d[select]
-        one=means.new_tensor(1.);zero=means.sum()*0
-        T=one;rgb=colors.new_zeros(3)+zero;n=normals.new_zeros(3)+zero
-        dep=zero;conv=zero;cumulative=zero.detach();have=False;sel=-1
-        previous_d=None;previous_G=None;previous_anchored=False
+            gid=gid[select]
+            G=G[select]
+            a=a[select]
+            d=d[select]
+        one=means.new_tensor(1.)
+        zero=means.sum()*0
+        T=one
+        rgb=colors.new_zeros(3)+zero
+        n=normals.new_zeros(3)+zero
+        dep=zero
+        conv=zero
+        cumulative=zero.detach()
+        have=False
+        sel=-1
+        previous_d=None
+        previous_G=None
+        previous_anchored=False
         for j in range(gid.numel()):
-            g=gid[j];weight=T*a[j];rgb=rgb+weight*colors[g];n=n+weight*normals[g]
+            g=gid[j]
+            weight=T*a[j]
+            rgb=rgb+weight*colors[g]
+            n=n+weight*normals[g]
             cumulative=cumulative+(opacity[g].detach()+.1)*G[j].detach()
             crossed=bool(cumulative>.6)
             if not have and (crossed or terminal):
                 value=.5*(d[j]+previous_d) if midpoint and previous_d is not None else d[j]
-                dep=d[j]+(value-d[j]).detach();sel=int(g)
+                dep=d[j]+(value-d[j]).detach()
+                sel=int(g)
                 have=crossed
             if previous_d is not None:
                 delta=d[j]-previous_d
@@ -225,9 +264,16 @@ def physical_order_reference(means, rays, colors, opacity, normals, offsets,
                     surrogate=w*2*delta.detach()*sd
                     conv=conv+energy.detach()+surrogate-surrogate.detach()
             previous_anchored=previous_d is not None
-            previous_d=d[j];previous_G=G[j];T=T*(1-a[j])
-        rgb_out.append(rgb);alpha_out.append(1-T);normal_out.append(n);depth_out.append(dep)
-        valid_out.append(have or (terminal and gid.numel()>0));conv_out.append(conv);selected_out.append(sel)
+            previous_d=d[j]
+            previous_G=G[j]
+            T=T*(1-a[j])
+        rgb_out.append(rgb)
+        alpha_out.append(1-T)
+        normal_out.append(n)
+        depth_out.append(dep)
+        valid_out.append(have or (terminal and gid.numel()>0))
+        conv_out.append(conv)
+        selected_out.append(sel)
     if not pixels.numel():
         zero=means.sum()*0
         return PhysicalOrderedOutputs(colors.new_zeros((0,3))+zero,means.new_zeros(0)+zero,

@@ -1,6 +1,6 @@
 """CUDA graph replay of the original fixed-image objective and its ATen VJP.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 Only tensor execution is captured. Native rendering, parameters, population
 statistics, finite-gradient checks and optimizer updates stay in their caller.
 """

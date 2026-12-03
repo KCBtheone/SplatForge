@@ -1,6 +1,6 @@
 // GOF ray maxima and AmbiSuR planar events: fused forward + analytic VJP.
 // Independent implementation of SplatForge's own tensor equations.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>

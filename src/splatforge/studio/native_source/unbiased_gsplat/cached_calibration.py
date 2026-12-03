@@ -1,6 +1,6 @@
 """Scope the permitted renderer's two inversions to immutable view caches.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 No installed module or global torch function is modified. Cached values are
 computed with the original inverse operators on the original inverse(c2w)
 view matrix; the input camera_to_world is not used as an algebraic shortcut.

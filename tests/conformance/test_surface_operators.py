@@ -10,6 +10,33 @@ from splatforge.gaussian import SurfaceOperators, create_surface_runtime
 
 
 class SurfaceOperatorTests(unittest.TestCase):
+    def test_edge_weights_and_gradients_on_strided_rgb(self):
+        from splatforge.studio.vcr_losses import edge_aware_weight
+
+        generator = torch.Generator().manual_seed(87)
+        rgb = torch.randn(8, 5, 3, generator=generator, dtype=torch.float64).transpose(0, 1)
+        rgb.requires_grad_()
+        actual = edge_aware_weight(rgb)
+        expected = torch.zeros_like(actual)
+        for y in range(1, 4):
+            for x in range(1, 7):
+                adjacent = rgb[[y, y, y - 1, y + 1], [x - 1, x + 1, x, x]]
+                diffs = (rgb[y, x] - adjacent).abs().mean(1)
+                expected[y, x] = (-diffs[diffs.argmax()]).exp()
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(torch.autograd.grad(actual.sum(), rgb)[0],
+                                   torch.autograd.grad(expected.sum(), rgb)[0])
+
+        # All four neighbours tie. The first incident edge gets the derivative.
+        tie = torch.zeros(3, 3, 1, dtype=torch.float64)
+        tie[1, 1] = 1
+        tie.requires_grad_()
+        gradient = torch.autograd.grad(edge_aware_weight(tie)[1, 1], tie)[0]
+        expected_grad = torch.zeros_like(tie)
+        expected_grad[1, 0] = torch.exp(tie.new_tensor(-1)).item()
+        expected_grad[1, 1] = -expected_grad[1, 0]
+        torch.testing.assert_close(gradient, expected_grad)
+
     @classmethod
     def setUpClass(cls):
         torch.set_num_threads(1)

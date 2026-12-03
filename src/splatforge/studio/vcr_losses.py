@@ -45,24 +45,15 @@ def edge_aware_weight(image):
     """
     if min(image.shape[:2]) < 3:
         return image.new_zeros(image.shape[:2])
-    channels_first = image.permute(2, 0, 1)
-    grad_left = torch.mean(
-        torch.abs(channels_first[:, 1:-1, 1:-1] - channels_first[:, 1:-1, :-2]), 0
-    )
-    grad_right = torch.mean(
-        torch.abs(channels_first[:, 1:-1, 1:-1] - channels_first[:, 1:-1, 2:]), 0
-    )
-    grad_top = torch.mean(
-        torch.abs(channels_first[:, 1:-1, 1:-1] - channels_first[:, :-2, 1:-1]), 0
-    )
-    grad_bottom = torch.mean(
-        torch.abs(channels_first[:, 1:-1, 1:-1] - channels_first[:, 2:, 1:-1]), 0
-    )
-    strongest = torch.max(
-        torch.stack((grad_left, grad_right, grad_top, grad_bottom), dim=-1), dim=-1
-    )[0]
-    weight = torch.exp(-strongest)
-    return F.pad(weight, (1, 1, 1, 1), mode="constant", value=0)
+    horizontal = image.diff(dim=1).abs().mean(dim=-1)
+    vertical = image.diff(dim=0).abs().mean(dim=-1)
+    # Keep the left, right, up, down priority for gradients at tied edges.
+    incident = torch.stack((
+        horizontal[1:-1, :-1], horizontal[1:-1, 1:],
+        vertical[:-1, 1:-1], vertical[1:, 1:-1],
+    ))
+    interior = torch.exp(-incident.max(dim=0).values)
+    return F.pad(interior, (1, 1, 1, 1))
 
 
 def gaussian_window(window_size: int, channels: int, device, dtype):

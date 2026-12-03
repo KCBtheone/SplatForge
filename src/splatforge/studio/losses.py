@@ -42,6 +42,30 @@ def photometric_loss(prediction, target, ssim_weight):
     ).abs().mean() + ssim_weight * ssim_loss(prediction, target)
 
 
+def paper_photometric_loss(prediction, target, ssim_weight):
+    from .vcr_losses import reference_ssim_loss
+
+    return torch.lerp((prediction - target).abs().mean(), reference_ssim_loss(prediction, target), ssim_weight)
+
+
+def surface_depth_geometry(depth, intrinsics, *, integer_pixels=False):
+    """Reconstruct camera-space points and centered depth normals on the image grid."""
+    from ..providers.torch.gaussian.reference import pixel_rays
+
+    height, width = depth.shape
+    if integer_pixels:
+        intrinsics = intrinsics.clone()
+        intrinsics[:2, 2] += .5
+    rays = pixel_rays(intrinsics, height=height, width=width)
+    points = depth[..., None] * rays
+    if min(height, width) < 3:
+        return points * 0, points
+    vertical = points[2:, 1:-1] - points[:-2, 1:-1]
+    horizontal = points[1:-1, 2:] - points[1:-1, :-2]
+    interior = F.normalize(torch.linalg.cross(vertical, horizontal), dim=-1)
+    return F.pad(interior, (0, 0, 1, 1, 1, 1)), points
+
+
 def normal_consistency(output, camera, ops, mask, *, normalize_numerator=False):
     normal, valid = ops("geometry.depth_normals@1", output.depth.squeeze(-1), camera.K)
     valid = valid & (output.alpha.squeeze(-1) > 0.1) & (mask.squeeze(-1) > 0)

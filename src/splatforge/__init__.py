@@ -23,5 +23,5 @@ __all__ = [
     "SplatForgeError",
 ]
 
-__version__ = "0.0.1a3"
+__version__ = "0.1.1"
 

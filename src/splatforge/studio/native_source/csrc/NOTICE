@@ -1,8 +1,11 @@
 Commercial Unbiased Surfel for gsplat
-Copyright 2026 SplatForge contributors
+Required Notice: Copyright 2026 SplatForge contributors
 
 This product is designed to interoperate with gsplat, Copyright 2023 The Nerfstudio
 Team and contributors, licensed under the Apache License, Version 2.0.
+
+The gsplat-derived rasterization loop in csrc/rasterize_unbiased_aux.cu
+retains Apache-2.0. SplatForge's own code uses PolyForm Noncommercial 1.0.0.
 
 The academic method description is attributed to Yixin Yang, Yang Zhou, and Hui
 Huang, "Introducing Unbiased Depth into 2D Gaussian Splatting for High-accuracy

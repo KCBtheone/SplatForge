@@ -1,6 +1,6 @@
 """Paper-derived PGSR planes on Apache gsplat's 3D rasterizer.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 Equations 1--6 and 13--16 of arXiv:2406.06521v2 define this module.
 No PGSR software, binary, checkpoint, or renderer is a dependency.
 """

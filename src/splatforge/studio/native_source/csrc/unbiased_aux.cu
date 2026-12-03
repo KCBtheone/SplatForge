@@ -1,5 +1,5 @@
-// Independently written CUDA for remaining SPEC operators.
-// Apache-2.0. No Unbiased_Surfel or PGSR source.
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// CUDA implementations of the auxiliary operators defined in SPEC.md.
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>

@@ -1,5 +1,5 @@
 // Independent implementation of the versioned alpha-compositing equations.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include <torch/extension.h>
 #include <cstring>
 #include <ATen/cuda/CUDAContext.h>
@@ -337,8 +337,7 @@ std::vector<torch::Tensor> cooperative_selected_fwd(torch::Tensor a,torch::Tenso
     return {rgb,alpha,znum,nnum,l1,l2,median,weights,prefix,auxw,auxd,mid,raw_l1,raw_l2};
 }
 
-// Explicit joint GOF handoff candidate. Original forward and matrix VJPs stay
-// outside this boundary. No scan, support pruning, precision change or fallback.
+// Backpropagate GOF compositing into ray geometry using the saved blend weights.
 using Bool3 = torch::PackedTensorAccessor32<bool,3,torch::RestrictPtrTraits>;
 __global__ void joint_gof_bwd(A3 a,A3 c,A3 d,A4 n,A3 w,A3 prefix,A3 auxw,A3 auxd,
     const int* mid,const float* l1,A3 length,torch::PackedTensorAccessor32<float,2,torch::RestrictPtrTraits> opacity,
@@ -389,7 +388,7 @@ std::vector<torch::Tensor> joint_gof_backward(torch::Tensor a,torch::Tensor c,to
     TORCH_CHECK(a.is_cuda()&&a.scalar_type()==torch::kFloat32&&P%32==0,
         "joint GOF candidate requires CUDA float32 and complete32pixel warps; no fallback");
     TORCH_CHECK(length.sizes()==a.sizes()&&response.sizes()==a.sizes()&&exponent.sizes()==a.sizes()
-        &&mask.sizes()==a.sizes()&&mask.scalar_type()==torch::kBool,"joint GOF handoff shapes");
+        &&mask.sizes()==a.sizes()&&mask.scalar_type()==torch::kBool,"incompatible GOF compositor tensor shapes");
     auto gq=torch::empty(n.sizes(),n.options()),gd=torch::empty_like(d),ge=torch::empty_like(a);
     auto go=torch::zeros_like(opacity),gc=torch::empty(c.sizes(),c.options());
     if(B*P)joint_gof_bwd<<<(B*P+31)/32,32,0,at::cuda::getCurrentCUDAStream()>>>(

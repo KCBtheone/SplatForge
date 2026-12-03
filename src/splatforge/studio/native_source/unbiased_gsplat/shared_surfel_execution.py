@@ -1,6 +1,6 @@
 """One serial shared forward, with the original two autograd/backward paths.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 The installed gsplat package is unchanged. Only the current process's native
 forward is scoped; original RGB and auxiliary visibility remain independent.
 """

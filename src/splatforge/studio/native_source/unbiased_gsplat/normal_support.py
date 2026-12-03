@@ -1,6 +1,6 @@
 """Owned optional support for depth normals across occlusion discontinuities.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """
 from __future__ import annotations
 import math
@@ -24,9 +24,11 @@ def continuous_normal_stencil(depth: Tensor, valid: Tensor, *, max_depth_jump: f
         raise ValueError('depth and valid must share a device')
     if not math.isfinite(max_depth_jump) or max_depth_jump<=0:
         raise ValueError('max_depth_jump must be finite and positive')
-    if min(depth.shape[-2:])<3:return torch.zeros_like(valid)
+    if min(depth.shape[-2:])<3:
+        return torch.zeros_like(valid)
     with torch.no_grad():
-        d=depth.detach();v=valid&torch.isfinite(d)&(d>0)
+        d=depth.detach()
+        v=valid&torch.isfinite(d)&(d>0)
         center=d[...,1:-1,1:-1]
         supported=v[...,1:-1,1:-1].clone()
         for neighbor,nv in ((d[...,1:-1,:-2],v[...,1:-1,:-2]),

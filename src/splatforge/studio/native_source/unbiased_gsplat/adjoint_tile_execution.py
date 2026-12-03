@@ -1,6 +1,6 @@
 """Skip only tiles with zero incoming VJP, using the original native kernels.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 Forward visibility, all original backward arithmetic and screen stores remain.
 """
 import importlib

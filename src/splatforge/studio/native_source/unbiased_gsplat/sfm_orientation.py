@@ -1,6 +1,6 @@
 """Optional initial tangent directions from ordinary input SfM neighborhoods.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 No point, scale, opacity, colour, learned surface or evaluator is changed.
 """
 from __future__ import annotations

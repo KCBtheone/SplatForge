@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Owned quadric edge collapse. Link, duplicate and normal-change constraints.
 #include <queue>
 #include <set>

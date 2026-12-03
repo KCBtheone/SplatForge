@@ -52,12 +52,15 @@ def restore_random_state(state):
 
 
 def check_resume_configuration(current, stored):
+    from .config import restore_surface_loss_settings
+
     # Execution location and completion/observation cadence may change. Method,
     # dataset, representation and losses may not change silently on resume.
     a = current.to_dict()
     b = json.loads(json.dumps(stored))
     a = json.loads(json.dumps(a))
     for record in (a, b):
+        restore_surface_loss_settings(record)
         if not record["loss"].get("radegs_normalize_numerator", False):
             record["loss"].pop("radegs_normalize_numerator", None)
         # Absence of the new disabled option has the original semantics.
@@ -370,6 +373,8 @@ class Trainer:
                 raise ValueError(
                     "run already has a checkpoint; pass --resume latest or choose a new output"
                 )
+            if not self.resume and (self.root / "config.yaml").is_file():
+                raise ValueError("This output contains an existing run. Choose a new output directory.")
             wait_for_capacity(self.config, self.write_state)
             self.setup()
             try:
@@ -400,10 +405,11 @@ class Trainer:
 
 def load_run(root, *, device=None, checkpoint="latest.pt"):
     from .config import load_config
+    from .methods import recipe_for
 
     root = Path(root).resolve()
     config = load_config(root / "config.yaml")
-    recipe = methods.get(config.method)
+    recipe = recipe_for(config.method, config.render.backend)
     if hasattr(recipe, "export_run"):
         raise ValueError(f"{config.method} uses native checkpoints. Use sf-export --run {root} for geometry.")
     if device:

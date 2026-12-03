@@ -1,6 +1,6 @@
 """One fixed-resolution execution graph for the existing joint image objective.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 Native reconstruction, normal construction and multi-view losses stay outside.
 """
 from .regional_commercial import (

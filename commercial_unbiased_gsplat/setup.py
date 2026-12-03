@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the optional fused CUDA extension. Apache-2.0, independently written."""
+"""Build the optional fused CUDA extension."""
 
 from __future__ import annotations
 

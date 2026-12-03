@@ -6,7 +6,7 @@ bounds. Numerical operators and their gradients stay on the model device.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 import torch
@@ -137,6 +137,20 @@ def project_geometry(scene, camera, ops, eps2d, near=0.01):
     return means, cov, cov_camera, jacobian, means2d, screen_cov, filtered
 
 
+def gof_screen_support(projected_axes, eps2d):
+    horizontal, vertical = projected_axes.unbind(1)
+    # Cauchy-Binet: the determinant of the projected covariance is the
+    # squared area spanned by its axis rows, even for a thin tilted ellipse.
+    raw = torch.linalg.cross(horizontal, vertical).square().sum(-1)
+    trace = projected_axes.square().sum(dim=(1, 2))
+    det = raw + eps2d * (trace + eps2d)
+    mid = 0.5 * trace + eps2d
+    largest = mid + (mid.square() - det).clamp_min(0.1).sqrt()
+    radii = (3 * largest.clamp_min(0).sqrt()).ceil()
+    factor = (raw.clamp_min(1e-6) / (det.clamp_min(1e-6) + 1e-6) + 1e-6).sqrt()
+    return radii, torch.where((det > 1e-6) & (raw > 1e-6), factor, 0.0)
+
+
 class TorchRenderer:
     def __init__(self, config, *, mode, trunc_sigma=2.0, ops=None):
         self.config = config
@@ -151,17 +165,28 @@ class TorchRenderer:
     def render(self, scene, camera, *, selected=None):
         config = self.config
         ops = self.ops
+        input_camera = camera
+        author_gof = self.mode == "gof" and config.backend == "gof-rays"
+        if author_gof:
+            from .vcr_renderer import centred_intrinsic
+
+            camera = replace(camera, K=centred_intrinsic(camera).to(camera.K))
         means, cov, cov_camera, J, means2d, screen_cov, filtered = project_geometry(
             scene, camera, ops, config.eps2d, config.near
         )
         if means2d.requires_grad:
             means2d.retain_grad()
             means2d.absgrad = torch.zeros_like(means2d)
-        inverse_screen = torch.linalg.inv(filtered)
+        inverse_screen = None if author_gof else torch.linalg.inv(filtered)
         extent = self.trunc_sigma if self.mode == "ambisur" else config.sigma_extent
         radii = extent * torch.linalg.eigvalsh(filtered)[:, -1].clamp_min(0).sqrt()
         opacity = scene.opacities
-        if config.antialiased:
+        if author_gof:
+            basis = camera.world_to_camera[:3, :3] @ rotation_matrix(scene.quats)
+            projected_axes = (J @ basis) * scene.scales[:, None, :]
+            radii, factor = gof_screen_support(projected_axes, config.eps2d)
+            opacity = opacity * factor
+        elif config.antialiased:
             opacity = (
                 opacity
                 * (
@@ -200,7 +225,7 @@ class TorchRenderer:
             gaussian_normals = F.normalize(
                 (fullJ.transpose(-1, -2) @ ray_normal.unsqueeze(-1)).squeeze(-1), dim=-1
             )
-        elif self.mode == "ambisur":
+        elif self.mode in ("ambisur", "ewa", "scaffold"):
             rotation = rotation_matrix(scene.quats)
             axis = scene.scales.detach().argmin(-1)
             world_normal = rotation.gather(
@@ -212,9 +237,40 @@ class TorchRenderer:
                 -gaussian_normals,
                 gaussian_normals,
             )
-            plane_distance = (gaussian_normals * means).sum(-1)
+            if self.mode == "ambisur":
+                plane_distance = (gaussian_normals * means).sum(-1)
         elif self.mode == "gof":
-            inverse_cov = torch.linalg.inv(cov_camera)
+            if author_gof:
+                # Cycle the principal axes so the thinnest one comes last.
+                thin = scene.scales.detach().argmin(-1, keepdim=True)
+                order = (thin + thin.new_tensor([1, 2, 0])) % 3
+                basis = basis.gather(2, order[:, None].expand(-1, 3, -1))
+                sx, sy, sz = scene.scales.gather(1, order).unbind(-1)
+                axis_weights = torch.stack(((sz / sx).square(), (sz / sy).square(),
+                                            torch.ones_like(sz)), dim=-1)
+                area_weights = torch.stack((sy.reciprocal(), sx.reciprocal(),
+                                            (sz / sx) / sy), dim=-1)
+                precise_slot = None
+                if scene.quats.dtype == torch.float32:
+                    # The transverse opacity gradient amplifies orientation
+                    # roundoff by the squared aspect ratio. Preserve the thin
+                    # projection once that amplification reaches 1 / eps.
+                    threshold = torch.finfo(torch.float32).eps ** 0.5
+                    widest = torch.maximum(sx.detach(), sy.detach())
+                    narrow_ids = (sz.detach() < threshold * widest).nonzero().flatten()
+                    if len(narrow_ids):
+                        precise_slot = torch.full_like(thin[:, 0], -1)
+                        precise_slot[narrow_ids] = torch.arange(
+                            len(narrow_ids), device=thin.device
+                        )
+                        precise_basis = camera.world_to_camera[:3, :3].double() @ rotation_matrix(
+                            scene.quats[narrow_ids].double()
+                        )
+                        precise_basis = precise_basis.gather(
+                            2, order[narrow_ids, None].expand(-1, 3, -1)
+                        )
+            else:
+                inverse_cov = torch.linalg.inv(cov_camera)
             # An exact project/unproject composition exposes view-space means
             # for densification without replacing the ray-Gaussian geometry.
             proxy_xy = (
@@ -232,7 +288,7 @@ class TorchRenderer:
             .cpu()
             .numpy()
         )
-        tile = config.tile_size
+        tile = 16 if author_gof else config.tile_size
         images = {
             name: []
             for name in (
@@ -247,7 +303,7 @@ class TorchRenderer:
                 "ambiguity_mask",
             )
         }
-        if self.mode in ("gof", "radegs"):
+        if self.mode in ("gof", "radegs", "scaffold"):
             images["normal_numerator"] = []
         for top in range(0, camera.height, tile):
             row = {name: [] for name in images}
@@ -262,6 +318,18 @@ class TorchRenderer:
                     & (bounds[:, 3] > config.near)
                     & (bounds[:, 3] < config.far)
                 )
+                if author_gof:
+                    # CUDA bins the EWA radius around integer pixel centers.
+                    anchor = bounds[:, :2] - 0.5
+                    lower = (anchor - bounds[:, 2:3]) / tile
+                    upper = (anchor + bounds[:, 2:3] + tile - 1) / tile
+                    visible = (
+                        (lower[:, 0].astype(int) <= left // tile)
+                        & (upper[:, 0].astype(int) > left // tile)
+                        & (lower[:, 1].astype(int) <= top // tile)
+                        & (upper[:, 1].astype(int) > top // tile)
+                        & (bounds[:, 3] > 0.2)
+                    )
                 indices = torch.as_tensor(
                     visible.nonzero()[0], device=scene.means.device, dtype=torch.long
                 )
@@ -269,9 +337,10 @@ class TorchRenderer:
                 tile_rays = rays[top : top + height, left : left + width].reshape(-1, 3)
                 pixels = (tile_rays @ camera.K.T)[:, :2]
                 delta = pixels.unsqueeze(0) - means2d[indices, None]
-                squared = torch.einsum(
-                    "npi,nij,npj->np", delta, inverse_screen[indices], delta
-                )
+                if not author_gof:
+                    squared = torch.einsum(
+                        "npi,nij,npj->np", delta, inverse_screen[indices], delta
+                    )
                 if self.mode == "gof":
                     pixel_means = proxy_means[indices, None, :].expand(
                         -1, len(tile_rays), -1
@@ -289,13 +358,41 @@ class TorchRenderer:
                             target.absgrad.index_add_(0, ids, value)
 
                         pixel_means.register_hook(accumulate)
-                    qd = torch.einsum("nij,pj->npi", inverse_cov[indices], tile_rays)
-                    denominator = (qd * tile_rays).sum(-1).clamp_min(1e-12)
-                    depth = (pixel_means * qd).sum(-1) / denominator
-                    offset = depth[..., None] * tile_rays - pixel_means
-                    exponent = torch.einsum(
-                        "npi,nij,npj->np", offset, inverse_cov[indices], offset
-                    )
+                    if author_gof:
+                        axes = basis[indices]
+                        local_ray = torch.einsum("pi,nij->npj", tile_rays, axes)
+                        local_mean = torch.einsum("npi,nij->npj", pixel_means, axes)
+                        if precise_slot is not None:
+                            slots = precise_slot[indices]
+                            narrow = (slots >= 0).nonzero().flatten()
+                            if len(narrow):
+                                frames = precise_basis[slots[narrow]]
+                                narrow_rays = torch.einsum(
+                                    "pi,nij->npj", tile_rays.double(), frames
+                                )
+                                narrow_means = torch.einsum(
+                                    "npi,nij->npj", pixel_means[narrow].double(), frames
+                                )
+                                local_ray = local_ray.index_copy(0, narrow, narrow_rays.to(local_ray))
+                                local_mean = local_mean.index_copy(0, narrow, narrow_means.to(local_mean))
+                        weighted_ray = local_ray * axis_weights[indices, None]
+                        denominator = (local_ray * weighted_ray).sum(-1)
+                        depth = (local_mean * weighted_ray).sum(-1) / denominator
+                        # Divide both ray quadratics by the largest precision
+                        # before evaluation. The cross product gives the
+                        # squared perpendicular distance without subtraction.
+                        area = torch.linalg.cross(local_mean, local_ray) * area_weights[indices, None]
+                        exponent = area.square().sum(-1) / denominator
+                        unit_scale = weighted_ray.abs().amax(-1, keepdim=True).detach()
+                        qd = torch.einsum("nij,npj->npi", axes, weighted_ray / unit_scale)
+                    else:
+                        qd = torch.einsum("nij,pj->npi", inverse_cov[indices], tile_rays)
+                        denominator = (qd * tile_rays).sum(-1).clamp_min(1e-12)
+                        depth = (pixel_means * qd).sum(-1) / denominator
+                        offset = depth[..., None] * tile_rays - pixel_means
+                        exponent = torch.einsum(
+                            "npi,nij,npj->np", offset, inverse_cov[indices], offset
+                        )
                     response = torch.exp(-0.5 * exponent.clamp_min(0))
                     normals = F.normalize(-qd, dim=-1)
                 else:
@@ -316,6 +413,11 @@ class TorchRenderer:
                         depth = radial_depth / torch.linalg.vector_norm(
                             tile_rays, dim=-1
                         )
+                    elif self.mode == "ewa":
+                        depth = means[indices, 2:3].expand_as(response)
+                    elif self.mode == "scaffold":
+                        radial = means[indices].norm(dim=-1, keepdim=True)
+                        depth = radial / tile_rays.norm(dim=-1)
                     else:
                         denominator = (normals * tile_rays).sum(-1)
                         safe = torch.where(
@@ -325,19 +427,27 @@ class TorchRenderer:
                         )
                         depth = plane_distance[indices, None] / safe
                         response = torch.where(denominator.abs() > 1e-8, response, 0)
-                response = torch.where(
-                    (squared <= extent**2)
-                    & (depth > config.near)
-                    & (depth < config.far),
-                    response,
-                    0,
-                )
-                alphas = opacity[indices, None] * response
+                if author_gof:
+                    unclamped = opacity[indices, None] * response
+                    alphas = unclamped + (unclamped.clamp(max=0.99) - unclamped).detach()
+                    alphas = torch.where((depth > 0.2) & (alphas >= 1 / 255), alphas, 0)
+                    alphas = torch.where((1 - alphas).cumprod(0) >= 1e-4, alphas, 0)
+                else:
+                    response = torch.where(
+                        (squared <= extent**2) & (depth > config.near) & (depth < config.far),
+                        response, 0,
+                    )
+                    alphas = opacity[indices, None] * response
                 rgb, alpha, znum, nnum, l1, l2, median, weights = ops(
                     "splat.alpha_composite@1", alphas, colors[indices], depth, normals,
                     detach_l1_weights=self.mode == "gof",
                 )
                 expected = znum / alpha.clamp_min(1e-8)
+                if author_gof:
+                    from .methods.gof import gof_depth_statistics
+
+                    median, l2 = gof_depth_statistics(weights, depth)
+                    expected = median
                 if self.mode == "ambisur":
                     dnum = (weights * plane_distance[indices, None]).sum(0)
                     denominator = (nnum * tile_rays).sum(-1)
@@ -379,7 +489,7 @@ class TorchRenderer:
                     "ray_color": ray_color[:, None],
                     "ambiguity_mask": ambiguity[:, None],
                 }
-                if self.mode in ("gof", "radegs"):
+                if self.mode in ("gof", "radegs", "scaffold"):
                     values["normal_numerator"] = nnum
                 for name, value in values.items():
                     row[name].append(value.reshape(height, width, -1))
@@ -389,13 +499,30 @@ class TorchRenderer:
             **{name: torch.cat(value, 0) for name, value in images.items()},
             projected_means=means2d,
             projected_radii=radii,
-            camera=camera,
+            camera=input_camera,
             gaussian_rows=scene.means,
         )
 
 
 renderers = ComponentRegistry("splatforge.renderers")
 renderers.register("torch", TorchRenderer)
+
+
+def _gof_renderer(config, **kwargs):
+    if kwargs["mode"] != "gof":
+        raise ValueError("gof-rays requires the GOF method")
+    return TorchRenderer(config, **kwargs)
+
+
+renderers.register("gof-rays", _gof_renderer)
+
+
+def _surface_rays(config, **kwargs):
+    from .methods.surface_rays import SurfaceRayRenderer
+    return SurfaceRayRenderer(config, **kwargs)
+
+
+renderers.register("surface-rays", _surface_rays)
 
 
 def _batched_factory(config, **kwargs):

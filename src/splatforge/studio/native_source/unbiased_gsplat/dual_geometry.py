@@ -1,6 +1,6 @@
 """Owned candidate-order geometry, independent of photometric composition.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 Experimental: native numeric qualification is required before training adoption.
 """
 from __future__ import annotations
@@ -93,10 +93,9 @@ def candidate_geometry(meta, normals_camera, *, midpoint, terminal, front, quart
 def candidate_geometry_reference(means, rays, colors, opacity, normals, offsets,
                                  ids, pixels, width, height, tile, *, midpoint=True,
                                  terminal=True, front=True, quarter=1.):
-    """Tiny owned tensor specification for neutral fixtures, never a fallback.
+    """Evaluate ray geometry and the slot-dependent gradient for selected pixels.
 
-    Forward physics and the prescribed slot-dependent surrogate are separate.
-    Original CSR slot positions, including all rejected slots, define batches.
+    Batch boundaries use the original CSR slots, including rejected hits.
     """
     if ids.numel()*pixels.numel()>1000000:
         raise ValueError('Candidate reference is restricted to small numeric fixtures')
@@ -105,45 +104,67 @@ def candidate_geometry_reference(means, rays, colors, opacity, normals, offsets,
     for pix in pixels.detach().cpu().tolist():
         x,y=pix%width+.5,pix//width+.5
         t=(pix//width//tile)*((width+tile-1)//tile)+(pix%width//tile)
-        lo=int(flat_offsets[t]);hi=int(flat_offsets[t+1]) if t+1<offsets.numel() else ids.numel()
+        lo=int(flat_offsets[t])
+        hi=int(flat_offsets[t+1]) if t+1<offsets.numel() else ids.numel()
         zero=(means.sum()+rays.sum()+opacity.sum()+normals.sum()+colors.sum())*0
-        rgb=colors.new_zeros(3)+zero;normal=normals.new_zeros(3)+zero
-        depth=zero;conv=zero;T=zero+1;accum=zero.detach();have=False;selected=-1
-        prior=None;anchor=None
+        rgb=colors.new_zeros(3)+zero
+        normal=normals.new_zeros(3)+zero
+        depth=zero
+        conv=zero
+        T=zero+1
+        accum=zero.detach()
+        have=False
+        selected=-1
+        prior=None
+        anchor=None
         for slot in range(lo,hi):
-            g=int(ids[slot]);h=rays[g].double();m=means[g].double()
+            g=int(ids[slot])
+            h=rays[g].double()
+            m=means[g].double()
             cross=torch.linalg.cross(x*h[2]-h[0],y*h[2]-h[1],dim=-1)
-            if not bool(cross[2].detach()!=0):continue
-            uv=cross[:2]/cross[2];rho3=uv.square().sum();rho2=2*(m-m.new_tensor([x,y])).square().sum()
+            if not bool(cross[2].detach()!=0):
+                continue
+            uv=cross[:2]/cross[2]
+            rho3=uv.square().sum()
+            rho2=2*(m-m.new_tensor([x,y])).square().sum()
             G=(-.5*torch.minimum(rho3,rho2)).exp().float()
             d=torch.where(rho3<=rho2,(uv*h[2,:2]).sum()+h[2,2],h[2,2]).float()
             raw_alpha=opacity[g]*G
             # Prescribed surrogate: capped value, unit adjoint to raw_alpha.
             # Subtract identical raw values before adding the forward cap.
             a=raw_alpha.clamp(max=.99).detach()+(raw_alpha-raw_alpha.detach())
-            if not bool(torch.isfinite(d.detach())&torch.isfinite(G.detach())&(d.detach()>=.2)&(a.detach()>=1/255)):continue
+            if not bool(torch.isfinite(d.detach())&torch.isfinite(G.detach())&(d.detach()>=.2)&(a.detach()>=1/255)):
+                continue
             next_T=T*(1-a)
-            if bool(next_T.detach()<1e-4):break
-            weight=T*a;rgb=rgb+weight*colors[g];normal=normal+weight*normals[g]
+            if bool(next_T.detach()<1e-4):
+                break
+            weight=T*a
+            rgb=rgb+weight*colors[g]
+            normal=normal+weight*normals[g]
             accum=accum+((opacity[g].detach()+.1)*G.detach()).clamp(max=.99)
             crossed=bool(accum>=.6)
             if not have and (crossed or terminal):
                 value=.5*(d+prior[1]) if midpoint and prior is not None else d
-                depth=d+(value-d).detach();selected=slot-lo;have=crossed
+                depth=d+(value-d).detach()
+                selected=slot-lo
+                have=crossed
             if prior is not None:
-                ps,pd,pG=prior;delta=d-pd
+                ps,pd,pG=prior
+                delta=d-pd
                 if (not front or bool(T.detach()>.09)) and bool(delta.detach().abs()<=quarter):
                     common=2*delta.detach()*torch.minimum(G.detach(),pG.detach())
                     current_gain=1.25 if not front or bool(delta.detach()>=0) else 1.
                     prior_gain=1. if not front or bool(delta.detach()>=0) else 1.25
                     surrogate=zero
-                    if (hi-1-slot)//256==(hi-1-ps)//256:surrogate=surrogate+current_gain*common*d
+                    if (hi-1-slot)//256==(hi-1-ps)//256:
+                        surrogate=surrogate+current_gain*common*d
                     if anchor is not None and (hi-1-anchor)//256==(hi-1-ps)//256:
                         surrogate=surrogate-prior_gain*common*pd
                     energy=torch.minimum(G.detach(),pG.detach())*delta.detach().square()
                     conv=conv+energy+(surrogate-surrogate.detach())
             anchor=None if prior is None else prior[0]
-            prior=(slot,d,G);T=next_T
+            prior=(slot,d,G)
+            T=next_T
         for out,value in zip(outputs,(rgb,1-T,normal,depth,have or (terminal and prior is not None),conv,selected)):
             out.append(value)
     return PhysicalOrderedOutputs(*(torch.stack(v) if i not in (4,6) else torch.tensor(v,device=means.device,

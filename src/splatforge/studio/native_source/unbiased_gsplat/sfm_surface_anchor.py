@@ -1,6 +1,6 @@
 """Experimental surface constraints from ordinary input SfM training tracks.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 This is an owned additional constraint, not an Unbiased Surfel paper equation.
 It never reads an evaluator, reference mesh, manual anchor list or trained seed.
 """
@@ -38,33 +38,49 @@ def build_training_targets(inputs, *, minimum_observations=3, minimum_parallax_d
     """Use only original training observations with trusted non-hair identity."""
     if minimum_observations<3 or not (0<minimum_parallax_degrees<180) or reprojection_max<=0:
         raise ValueError('Invalid SfM input-quality requirements')
-    lookup={int(pid):i for i,pid in enumerate(inputs.point_ids)};tracks={}
+    lookup={int(pid):i for i,pid in enumerate(inputs.point_ids)}
+    tracks={}
     for frame in inputs.train_indices:
-        row=inputs.rows[frame];item=inputs.load(frame);c2w=np.asarray(row['c2w'],dtype=np.float64)
-        view=np.linalg.inv(c2w);k=np.asarray(row['K'],dtype=np.float64)
+        row=inputs.rows[frame]
+        item=inputs.load(frame)
+        c2w=np.asarray(row['c2w'],dtype=np.float64)
+        view=np.linalg.inv(c2w)
+        k=np.asarray(row['K'],dtype=np.float64)
         trusted=(item['foreground']&item['known']&~item['unknown']&(item['body']>=.99)&(item['hair']<.99))
         h,w=trusted.shape
         for record in row['observations']:
-            pid=int(record['point']);index=lookup.get(pid)
-            if index is None:continue
+            pid=int(record['point'])
+            index=lookup.get(pid)
+            if index is None:
+                continue
             point=np.asarray(inputs.points[index],dtype=np.float64)
             camera=view[:3,:3]@point+view[:3,3]
-            if not np.isfinite(camera).all() or camera[2]<=.01:continue
-            uv=k@camera;uv=uv[:2]/uv[2]
-            if np.linalg.norm(uv-np.array([record['x'],record['y']]))>reprojection_max:continue
+            if not np.isfinite(camera).all() or camera[2]<=.01:
+                continue
+            uv=k@camera
+            uv=uv[:2]/uv[2]
+            if np.linalg.norm(uv-np.array([record['x'],record['y']]))>reprojection_max:
+                continue
             x,y=np.floor(uv-.5).astype(int)
-            if not (0<=x<w-1 and 0<=y<h-1) or not trusted[y:y+2,x:x+2].all():continue
-            ray=point-c2w[:3,3];length=np.linalg.norm(ray)
-            if not np.isfinite(length) or length<=0:continue
+            if not (0<=x<w-1 and 0<=y<h-1) or not trusted[y:y+2,x:x+2].all():
+                continue
+            ray=point-c2w[:3,3]
+            length=np.linalg.norm(ray)
+            if not np.isfinite(length) or length<=0:
+                continue
             tracks.setdefault(pid,[]).append((frame,uv,float(camera[2]),ray/length))
-    per_frame=[[] for _ in inputs.rows];kept_points=0
+    per_frame=[[] for _ in inputs.rows]
+    kept_points=0
     for records in tracks.values():
-        if len(records)<minimum_observations:continue
+        if len(records)<minimum_observations:
+            continue
         rays=np.stack([r[3] for r in records])
         angle=float(np.degrees(np.arccos(np.clip((rays@rays.T).min(),-1.,1.))))
-        if angle<minimum_parallax_degrees:continue
+        if angle<minimum_parallax_degrees:
+            continue
         kept_points+=1
-        for frame,uv,z,_ in records:per_frame[frame].append((float(uv[0]),float(uv[1]),z))
+        for frame,uv,z,_ in records:
+            per_frame[frame].append((float(uv[0]),float(uv[1]),z))
     targets=[]
     for records in per_frame:
         values=np.asarray(records,dtype=np.float32).reshape(-1,3)
@@ -88,10 +104,15 @@ def surface_anchor_loss(depth,valid,uv,target_depth,*,scene_radius=1.):
         raise ValueError('Targets must have shapes [N,2] and [N]')
     if any(t.device!=depth.device or t.dtype!=depth.dtype for t in [uv,target_depth]):
         raise ValueError('Measurement tensors must share depth device and dtype')
-    if not math.isfinite(scene_radius) or scene_radius<=0:raise ValueError('Invalid scene radius')
-    finite=valid&torch.isfinite(depth);storage=torch.where(finite,depth,torch.zeros_like(depth))
-    if len(uv)==0:return storage.sum()*0,torch.zeros((),device=depth.device,dtype=torch.int64)
-    uv=uv.detach();target_depth=target_depth.detach();h,w=depth.shape
+    if not math.isfinite(scene_radius) or scene_radius<=0:
+        raise ValueError('Invalid scene radius')
+    finite=valid&torch.isfinite(depth)
+    storage=torch.where(finite,depth,torch.zeros_like(depth))
+    if len(uv)==0:
+        return storage.sum()*0,torch.zeros((),device=depth.device,dtype=torch.int64)
+    uv=uv.detach()
+    target_depth=target_depth.detach()
+    h,w=depth.shape
     target_valid=torch.isfinite(uv).all(-1)&torch.isfinite(target_depth)&(target_depth>0)
     target_valid&=(uv[:,0]>=.5)&(uv[:,0]<=w-.5)&(uv[:,1]>=.5)&(uv[:,1]<=h-.5)
     safe_uv=torch.where(torch.isfinite(uv),uv,torch.zeros_like(uv))
@@ -100,5 +121,6 @@ def surface_anchor_loss(depth,valid,uv,target_depth,*,scene_radius=1.):
     sampled=F.grid_sample(source,grid,mode='bilinear',padding_mode='zeros',align_corners=False)[0,:,:,0]
     error=sampled[0]-target_depth
     active=target_valid&(sampled[1]>=.999)&torch.isfinite(error)&(error.abs()<=scene_radius/4)
-    safe_error=torch.where(active,error,torch.zeros_like(error));count=active.sum()
+    safe_error=torch.where(active,error,torch.zeros_like(error))
+    count=active.sum()
     return safe_error.square().sum()/count.clamp_min(1),count

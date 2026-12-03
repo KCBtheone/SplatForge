@@ -2,7 +2,8 @@
 
 Normative math stays in SPEC.md / the Torch implementation. This module
 never silently substitutes: the used backend is always returned.
-CUDA kernels are independently written under Apache-2.0.
+SplatForge's kernels use PolyForm Noncommercial 1.0.0. The gsplat-derived
+portions of the tile rasterizer retain Apache-2.0.
 """
 
 from __future__ import annotations
@@ -486,8 +487,10 @@ class _RayDepthOrderedAuxRaster(torch.autograd.Function):
         arguments=(
             means.contiguous().float(),rays.contiguous().float(),opac.contiguous().float(),
             offsets.contiguous(),ids.contiguous(),width,height,tile,eps,threshold,radius)
-        if terminal_surface:arguments+=(surface_midpoint,True)
-        elif surface_midpoint:arguments+=(True,)
+        if terminal_surface:
+            arguments+=(surface_midpoint,True)
+        elif surface_midpoint:
+            arguments+=(True,)
         outputs=unbiased_gsplat_cuda.rasterize_unbiased_aux_ray_order(*arguments)
         ctx.save_for_backward(means,rays,opac,*outputs[4:])
         ctx.constants=(width,height,eps,threshold,radius,far_k)
@@ -497,13 +500,16 @@ class _RayDepthOrderedAuxRaster(torch.autograd.Function):
     def backward(ctx,g_depth,g_valid,g_conv,g_selected):
         means,rays,opac,keys,values,prefix=ctx.saved_tensors
         width,height,eps,threshold,radius,far_k=ctx.constants
-        if g_depth is None:g_depth=means.new_zeros((1,height,width))
-        if g_conv is None:g_conv=means.new_zeros((1,height,width))
+        if g_depth is None:
+            g_depth=means.new_zeros((1,height,width))
+        if g_conv is None:
+            g_conv=means.new_zeros((1,height,width))
         arguments=(
             means.contiguous().float(),rays.contiguous().float(),opac.contiguous().float(),
             keys,values,prefix,g_depth.contiguous().float(),g_conv.contiguous().float(),
             width,height,eps,threshold,radius,far_k)
-        if ctx.terminal_surface:arguments+=(True,)
+        if ctx.terminal_surface:
+            arguments+=(True,)
         gradients=unbiased_gsplat_cuda.rasterize_unbiased_aux_ray_order_backward(*arguments)
         return tuple(gradients)+(None,)*(len(ctx.needs_input_grad)-len(gradients))
 
@@ -560,7 +566,8 @@ def rasterize_unbiased_aux(
     )
     shared = SHARED_SURFEL_FORWARD_EXECUTION
     if shared is not None and getattr(shared, 'coupled_backward', False):
-        if coherent_midpoint:raise ValueError('Coherent midpoint has no qualified coupled backward')
+        if coherent_midpoint:
+            raise ValueError('Coherent midpoint has no qualified coupled backward')
         if AUXILIARY_STREAM_EXECUTION is not None or AUX_DEPTH_VJP_CARRY:
             raise RuntimeError('Joint reverse auxiliary fields require their original serial consumer')
         return shared.coupled_auxiliary(arguments)
@@ -585,7 +592,8 @@ class _PointNormalsCuda(torch.autograd.Function):
     def backward(ctx, gradient, mask_gradient):
         import point_normals_cuda as native
         points,normals,inverse=ctx.saved_tensors
-        if gradient is None:return torch.zeros_like(points),None,None,None,None
+        if gradient is None:
+            return torch.zeros_like(points),None,None,None,None
         return native.backward(points,normals,inverse,gradient.contiguous()),None,None,None,None
 
 

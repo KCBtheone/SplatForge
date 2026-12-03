@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT_FILES = (
     ".gitattributes", ".gitignore", "CONTRIBUTING.md",
     "LICENSE", "NOTICE", "README.md", "REUSE.toml", "THIRD_PARTY.md",
+    "LICENSES/Apache-2.0.txt", "LICENSES/PolyForm-Noncommercial-1.0.0.txt",
     "MANIFEST.in", "setup.py", "docs/ROADMAP.md",
     "docs/adr/0004-modular-surface-studio.md", "docs/mesh/PROCESSING.md",
     "docs/studio/PUBLIC_GUIDE.md", "provenance/surface_methods.json",
@@ -47,6 +48,7 @@ LOCAL_TESTS = {
 }
 COMPANION_FILES = (
     "LICENSE", "NOTICE", "SOURCE_POLICY.md",
+    "LICENSES/Apache-2.0.txt", "LICENSES/PolyForm-Noncommercial-1.0.0.txt",
     "pyproject.toml", "setup.py",
     "csrc/unbiased_fused_bind.cpp", "csrc/unbiased_fused.cu",
     "csrc/unbiased_aux.cu", "csrc/rasterize_unbiased_aux.cu",
@@ -179,6 +181,7 @@ def main() -> None:
     )
     (destination / companion / "MANIFEST.in").write_text(
         "include LICENSE NOTICE README.md SOURCE_POLICY.md SPEC.md\n"
+        "include LICENSES/Apache-2.0.txt LICENSES/PolyForm-Noncommercial-1.0.0.txt\n"
         "recursive-include csrc *.cu *.cpp\n"
         "recursive-include tests *.py\n"
         "global-exclude __pycache__ *.py[cod]\n",

@@ -1,6 +1,6 @@
 """Experimental opt-in input-only multi-view photo constraint.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 Owned extension of our permitted paper-derived patch operators. No neighbor
 learned depth, semantic ID, reference mesh, or author implementation is read.
 """
@@ -74,7 +74,8 @@ def input_photometric_consensus(layer, reference, neighbors, *, config=PGSRMulti
         ncc, variance_valid = normalized_cross_correlation(patches, sampled[..., 0],
                                                           variance_epsilon=config.variance_epsilon)
         target_view = neighbor.get('world_to_camera')
-        if target_view is None:target_view = torch.linalg.inv(neighbor['c2w'])
+        if target_view is None:
+            target_view = torch.linalg.inv(neighbor['c2w'])
         target_z = points@target_view[2, :3]+target_view[2, 3]
         valid = (center_valid & plane_valid & projection_valid.all(-1)
                  & _in_bounds(warped, width=w, height=h).all(-1)

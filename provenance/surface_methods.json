@@ -1,5 +1,21 @@
 {
-  "date": "2026-10-13",
+  "release": "0.0.1a4",
+  "integration_record_date": "2026-10-13",
+  "source_comparison": {
+    "scope": "The release compared Studio behavior against author source and selected reference functions or CUDA kernels in separate environments. The release guide records the tested inputs and remaining differences.",
+    "repositories": {
+      "2dgs": "https://github.com/hbb1/2d-gaussian-splatting",
+      "qgs": "https://github.com/will-zzy/QGS",
+      "sof": "https://github.com/r4dl/SOF",
+      "gggs": "https://github.com/HKUST-SAIL/Gaussian-Splatting-with-Stochastic-Solids",
+      "pagas": "https://github.com/UZ-SLAMLab/pagas",
+      "softgs": "https://github.com/KCBtheone/SoftGS",
+      "sugar": "https://github.com/Anttwo/SuGaR",
+      "gsdf": "https://github.com/city-super/GSDF",
+      "gof": "https://github.com/autonomousvision/gaussian-opacity-fields",
+      "milo": "https://github.com/Anttwo/MILo"
+    }
+  },
   "integration": {
     "radegs": {
       "repository": "https://github.com/Mollylulu/gsplat_radegs",
@@ -40,9 +56,9 @@
     "cuda_composite": "Independent Apache-2.0 CUDA float32 implementation of selected alpha-compositing values and VJPs; native Torch sort indices retained for L1 ties; detached L2 weights; no target restricted code. Explicit opt-in backend, 16 GPU fixture cases passed, real-object validation separately recorded.",
     "tile_binning": "Per-footprint construction with exact inclusive tile boundaries and globally stable depth order; exhaustive-list comparison regression, not a support reduction."
   },
+  "restricted_source_scope": "The earlier RaDe-GS, AmbiSuR and PGSR integration records identify the following source exclusions. The release comparisons are listed separately above.",
   "restricted_source_not_used": [
     "https://github.com/Fictionarry/AmbiSuR",
-    "https://github.com/autonomousvision/gaussian-opacity-fields",
     "https://github.com/HKUST-SAIL/RaDe-GS",
     "https://github.com/zju3dv/PGSR"
   ],

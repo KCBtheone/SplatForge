@@ -43,7 +43,8 @@ def partial_source(source,*,replay_transmittance=False):
     if marker not in source:
         raise ValueError('current native backward launch definition required')
     source=source.split(marker)[0]
-    if replay_transmittance:source=replay_transmittance_source(source)
+    if replay_transmittance:
+        source=replay_transmittance_source(source)
     destination='int32_t g = id_batch[t]; // flatten index in [I * N] or [nnz]'
     if source.count(destination)!=1:
         raise ValueError('unique native warp accumulation block required')
@@ -84,20 +85,24 @@ def native_include_paths(root):
 
 
 def extension(native_root,build_directory,*,compile=False,replay_transmittance=False):
-    root=Path(native_root);build=output_path(build_directory)
+    root=Path(native_root)
+    build=output_path(build_directory)
     name='sf_rade_ordered_adjoint_replay' if replay_transmittance else 'sf_rade_ordered_adjoint'
     if not compile:
         import importlib.util
         library=build/(name+'.so')
-        if not library.is_file():raise FileNotFoundError('precompile the isolated adjoint before scientific dispatch')
+        if not library.is_file():
+            raise FileNotFoundError('precompile the isolated adjoint before scientific dispatch')
         spec=importlib.util.spec_from_file_location(name,library)
-        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        module=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
         return module
     import os
     from torch.utils.cpp_extension import load_inline
     build.mkdir(parents=True,exist_ok=True)
     (build/'tmp').mkdir(exist_ok=True)
-    os.environ['TMPDIR']=str(build/'tmp');os.environ['MAX_JOBS']='2'
+    os.environ['TMPDIR']=str(build/'tmp')
+    os.environ['MAX_JOBS']='2'
     code=partial_source((root/'cuda/csrc/RasterizeToPixels3DGSBwd.cu').read_text(),replay_transmittance=replay_transmittance)
     code+='\n#include <c10/cuda/CUDAGuard.h>\n'
     code+='std::vector<at::Tensor> ordered_partials('+_ARGS+') {\n'+r'''
@@ -157,7 +162,9 @@ def extension(native_root,build_directory,*,compile=False,replay_transmittance=F
 
 class OrderedRasterBackward:
     def __init__(self,module,counts,*,replay_transmittance=False):
-        self.module=module;self.counts=counts;self.replay_transmittance=replay_transmittance
+        self.module=module
+        self.counts=counts
+        self.replay_transmittance=replay_transmittance
         if replay_transmittance and (not hasattr(module,'transmittance_replay_enabled') or not module.transmittance_replay_enabled()):
             raise ValueError('explicit transmittance replay binary required; no fallback')
 
@@ -167,12 +174,16 @@ class OrderedRasterBackward:
         means,conics,colors,opacity,ray_t,plane,normal=args[:7]
         if means.dtype!=torch.float32 or means.device.type!='cuda':
             raise ValueError('ordered adjoint has no precision/device fallback')
-        ids=args[14];N=means.numel()//2;W=int(args[11])**2//32
+        ids=args[14]
+        N=means.numel()//2
+        W=int(args[11])**2//32
         parts=self.module.ordered_partials(*args)
         self.counts['ordered_backward']+=1
-        if self.replay_transmittance:self.counts['transmittance_replay_backward']+=1
+        if self.replay_transmittance:
+            self.counts['transmittance_replay_backward']+=1
         # Integer membership/order only; no floating atomic accumulation.
-        keys=ids.long();order=torch.argsort(keys,stable=True)
+        keys=ids.long()
+        order=torch.argsort(keys,stable=True)
         sizes=torch.bincount(keys,minlength=N)
         offsets=torch.cat((sizes.new_zeros(1),sizes.cumsum(0)))
         templates=(means,means,conics,colors,opacity,ray_t,plane,normal)

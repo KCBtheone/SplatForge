@@ -32,7 +32,8 @@ def triangulate(points, radii=None):
 
 
 def marching_tetrahedra(
-    points, cells, values, field, *, level=0.0, binary_steps=8, inside_greater=True
+    points, cells, values, field, *, level=0.0, binary_steps=8, inside_greater=True,
+    edge_scales=None, gof_profile=False,
 ):
     points = np.asarray(points, np.float64)
     cells = np.asarray(cells, np.int64)
@@ -51,16 +52,23 @@ def marching_tetrahedra(
     low = points[unique[:, 0]].copy()
     high = points[unique[:, 1]].copy()
     low_inside = inside[unique[:, 0]]
+    low_sign = np.sign(values[unique[:, 0]] - level)
     for _ in range(binary_steps):
         middle = (low + high) / 2
         evaluated = np.asarray(field(middle))
         if evaluated.shape != (len(middle),) or not np.isfinite(evaluated).all():
             raise ValueError("field returned invalid bisection scalars")
         middle_inside = evaluated >= level if inside_greater else evaluated <= level
-        same = middle_inside == low_inside
+        same = (np.sign(evaluated - level) * low_sign > 0) if gof_profile else (middle_inside == low_inside)
         low[same] = middle[same]
         high[~same] = middle[~same]
     vertices = (low + high) / 2
+    at_level = values[unique] == level
+    merge_sites = not gof_profile and at_level.any()
+    if merge_sites:
+        exact_edges, endpoint = np.nonzero(at_level)
+        sites = unique[exact_edges, endpoint]
+        vertices[exact_edges] = points[sites]
     edge_indices = np.full((len(cells), 6), -1, np.int64)
     edge_indices[crossing] = inverse
     faces = []
@@ -86,6 +94,14 @@ def marching_tetrahedra(
                 get(row, b, d),
             )
             triangles = [[ac, ad, bc], [ad, bd, bc]]
+            if gof_profile:
+                # The GOF marching cases connect the intersections on local
+                # edges (0,2)/(1,3), or (0,3)/(1,2) when the former do not cross.
+                first = get(row, 0, 2)
+                if first < 0:
+                    first = get(row, 0, 3)
+                if first in (ac, bd):
+                    triangles = [[ac, ad, bd], [ac, bd, bc]]
         outward = points[cell[out]].mean(0) - points[cell[inn]].mean(0)
         for face in triangles:
             triangle = vertices[face]
@@ -106,4 +122,22 @@ def marching_tetrahedra(
         ),
         axis=-1,
     )
-    return vertices, faces[area > 1e-16]
+    keep = area > 1e-16
+    if edge_scales is not None:
+        scales = np.asarray(edge_scales)
+        lengths = np.linalg.norm(points[unique[:, 0]] - points[unique[:, 1]], axis=1)
+        supported = lengths <= scales[unique].sum(1)
+        keep &= supported[faces].all(1)
+        if gof_profile:
+            remap = np.cumsum(supported) - 1
+            return vertices[supported], remap[faces[keep]]
+    faces = faces[keep]
+    if merge_sites:
+        # Apply length limits to the actual crossing edges first. All edges
+        # terminating at an on-level site then share one geometric vertex.
+        unique[exact_edges] = sites[:, None]
+        _, first, remap = np.unique(unique, axis=0, return_index=True, return_inverse=True)
+        vertices, faces = vertices[first], remap[faces]
+        used, compact = np.unique(faces.ravel(), return_inverse=True)
+        return vertices[used], compact.reshape(-1, 3)
+    return vertices, faces

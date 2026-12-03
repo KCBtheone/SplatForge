@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Owned binary64-exact predicates and triangle BVH. No external geometry code.
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>

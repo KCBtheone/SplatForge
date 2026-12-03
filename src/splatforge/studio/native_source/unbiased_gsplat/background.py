@@ -1,6 +1,6 @@
 """Scene background composition for premultiplied native-family RGB.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 The background carries no depth, normal, opacity or trainable geometry.
 """
 from __future__ import annotations

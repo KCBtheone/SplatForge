@@ -71,7 +71,7 @@ def parser():
 def main(argv=None):
     args = parser().parse_args(argv)
     from .config import load_config
-    from .methods import methods
+    from .methods import methods, recipe_for
 
     if args.command == "methods":
         entries = []
@@ -124,7 +124,7 @@ def main(argv=None):
             if saved.is_file():
                 config_path = saved
         config = load_config(config_path, method=args.method, overrides=overrides)
-        recipe = methods.get(config.method)
+        recipe = recipe_for(config.method, config.render.backend)
         if hasattr(recipe, "train_run"):
             recipe.train_run(config, resume=args.resume)
         else:
@@ -135,20 +135,22 @@ def main(argv=None):
         run = args.run.expanduser()
         overrides = [f"export.kind={args.kind}"] if args.kind else []
         overrides += args.set
+        if any(not setting.startswith("export.") for setting in overrides):
+            raise ValueError("sf-export accepts export.* overrides for this method")
         config = load_config(run / "config.yaml")
-        recipe = methods.get(config.method)
+        recipe = recipe_for(config.method, config.render.backend)
         if hasattr(recipe, "export_run"):
-            if any(not setting.startswith("export.") for setting in overrides):
-                raise ValueError("sf-export accepts export.* overrides for this method")
             config = load_config(run / "config.yaml", overrides=overrides)
             result = recipe.export_run(config, run, device=args.device)
         else:
             from .exporters import export_pipeline
             from .trainer import load_run
+            from .artifacts import RunLock
 
-            pipeline, _ = load_run(run, device=args.device)
-            pipeline.config.export = load_config(run / "config.yaml", overrides=overrides).export
-            result = export_pipeline(pipeline, run)
+            with RunLock(run):
+                pipeline, _ = load_run(run, device=args.device)
+                pipeline.config.export = load_config(run / "config.yaml", overrides=overrides).export
+                result = export_pipeline(pipeline, run)
         print(json.dumps(result, indent=2))
     elif args.command == "eval":
         from .evaluation import evaluate_views, geometry_metrics

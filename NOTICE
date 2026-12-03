@@ -1,20 +1,27 @@
 SplatForge
-Copyright 2026 SplatForge contributors
+Required Notice: Copyright 2026 SplatForge contributors
 
-This distribution contains original SplatForge source and independently
-expressed mathematical operators inspired by the papers listed in
-provenance/surface_methods.json and the companion package's SPEC.md.
+See LICENSE for the license terms for SplatForge and its bundled sources.
 
-Optional integrations interoperate with gsplat, Copyright 2023 The Nerfstudio
-Team and contributors, and the Mollylulu gsplat_radegs port. Their source and
-binaries are not bundled. Preserve their applicable notices when installing
-or redistributing those dependencies.
+This distribution contains SplatForge implementations of published methods.
+THIRD_PARTY.md lists the method repositories, bundled components and external
+comparison backends. The matching guide and method reference record are
+installed under share/splatforge as PUBLIC_GUIDE.md and surface_methods.json.
+
+Optional integrations interoperate with the separately installed gsplat
+runtime, Copyright 2023 The Nerfstudio Team and contributors, and the
+Mollylulu gsplat_radegs port. Preserve their applicable notices when
+installing or redistributing those dependencies.
 
 The companion's Unbiased Surfel mathematical method is attributed to Yixin
 Yang, Yang Zhou, and Hui Huang, "Introducing Unbiased Depth into 2D Gaussian
 Splatting for High-accuracy Surface Reconstruction", arXiv:2503.06587v3.
-Its separate NOTICE and SOURCE_POLICY.md remain applicable.
+The Studio copy of the companion sources uses PolyForm Noncommercial 1.0.0
+for SplatForge's code. The parts of csrc/rasterize_unbiased_aux.cu derived
+from gsplat retain Apache-2.0. See splatforge/studio/native_source/LICENSE,
+NOTICE and csrc/NOTICE for the applicable notices.
 
 VCR-GauS method attribution: Chen et al., "VCR-GauS: View Consistent
 Depth-Normal Regularizer for Gaussian Surface Reconstruction",
-arXiv:2406.05774. The standalone PGSR source retains its own NOTICE.
+arXiv:2406.05774. The PGSR paper attribution appears in the native_source
+NOTICE.

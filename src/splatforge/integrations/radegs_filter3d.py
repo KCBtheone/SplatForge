@@ -53,6 +53,13 @@ def convolve_fields(scales, opacity, sigma):
     return smoothed, opacity * coefficient
 
 
+def filtered_opacity_logit_limit(coefficient, cap):
+    # Solve sigmoid(logit) * coefficient <= cap without evaluating logit(1).
+    return torch.where(coefficient > cap,
+                       cap.log() - (coefficient - cap).clamp_min(torch.finfo(coefficient.dtype).tiny).log(),
+                       torch.full_like(coefficient, torch.finfo(coefficient.dtype).max))
+
+
 class FilteredRenderer:
     def __init__(self, delegate, state):
         object.__setattr__(self, 'delegate', delegate)
@@ -146,9 +153,7 @@ class SamplingFilter3D:
         cap = parameter.new_tensor(self.pipeline.densifier.opacity_reset_max)
         # rho <= cap needs no clipping. Work in logits so rho ~= cap does not
         # introduce logit(1), and keep every internal/reset tensor finite FP32.
-        limit = torch.where(coefficient > cap,
-                            cap.log() - (coefficient - cap).clamp_min(torch.finfo(parameter.dtype).tiny).log(),
-                            torch.full_like(parameter, torch.finfo(parameter.dtype).max))
+        limit = filtered_opacity_logit_limit(coefficient, cap)
         parameter.clamp_(max=limit)
         state = optimizer.state.get(parameter, {})
         for key in ('exp_avg', 'exp_avg_sq'):

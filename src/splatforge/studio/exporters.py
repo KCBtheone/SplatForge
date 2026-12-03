@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from itertools import product
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -25,7 +26,7 @@ def gaussian_grid(model, config):
     if config.max_gaussians is not None and len(chosen) > config.max_gaussians:
         # Reduction is an explicit exporter setting, never an unrecorded OOM fallback.
         chosen = chosen[np.argsort(opacity[chosen])[-config.max_gaussians :]]
-    indices = torch.as_tensor(chosen, device=model.device)
+    indices = torch.as_tensor(chosen, device=model.means.device)
     means = model.means[indices].detach().cpu().numpy()
     scales = model.scales[indices].detach().cpu().numpy()
     rotation = rotation_matrix(model.quats[indices]).detach().cpu().numpy()
@@ -42,6 +43,10 @@ def gaussian_grid(model, config):
 class GOFExporter:
     @torch.no_grad()
     def export(self, pipeline, path, config):
+        if getattr(getattr(getattr(pipeline, "config", None), "render", None), "backend", None) == "gof-rays":
+            from .methods.gof_mesh import export_mesh
+
+            return export_mesh(pipeline, path, config)
         points, cells, seeds = gaussian_grid(pipeline.model, config)
         inverse = torch.linalg.inv(
             pipeline.ops(
@@ -102,12 +107,37 @@ class GOFExporter:
         }
 
 
+def surface_tsdf_settings(cameras, config):
+    """Resolve the automatic bounded 2DGS grid using the training-camera focus."""
+    depth = config.depth_max
+    if depth == -1:
+        poses = torch.stack([camera.camera_to_world[:3, :] for camera in cameras]).double()
+        origins, axes = poses[:, :, 3], poses[:, :, 2]
+        # Solve for the point with minimum summed squared distance to the
+        # optical axes. Use the camera centroid for unconstrained directions.
+        centroid = origins.mean(0)
+        planes = torch.eye(3, device=poses.device, dtype=poses.dtype) - axes[..., None] * axes[:, None, :]
+        offset = torch.linalg.lstsq(planes.reshape(-1, 3).cpu(),
+                                   (planes @ (origins - centroid)[..., None]).reshape(-1, 1).cpu()).solution
+        focus = centroid + offset[:, 0].to(centroid)
+        depth = 2 * (origins - focus).norm(dim=1).min().item()
+    if depth <= 0:
+        raise ValueError("automatic TSDF bounds need separated views; set export.depth_max for this camera rig")
+    voxel = depth / 1024 if config.voxel_size == -1 else config.voxel_size
+    truncation = voxel * 5 if config.truncation == -1 else config.truncation
+    return replace(config, depth_max=depth, voxel_size=voxel, truncation=truncation)
+
+
 class TSDFExporter:
     def intrinsics(self, camera):
         return camera.K
 
     @torch.no_grad()
     def export(self, pipeline, path, config):
+        if config.tsdf_backend == "open3d-surface":
+            cameras = [pipeline.data.frames[i].camera for i in pipeline.data.train_indices]
+            config = surface_tsdf_settings(cameras, config)
+            return self._open3d(pipeline, path, config)
         if config.tsdf_backend == "open3d":
             return self._open3d(pipeline, path, config)
         if config.tsdf_backend != "adaptive":
@@ -211,7 +241,8 @@ class TSDFExporter:
             depth[render.alpha.squeeze(-1).cpu().numpy() < config.alpha_min] = 0
             depth[~np.isfinite(depth) | (depth <= 0)] = 0
             if config.mask_background:
-                depth[sample["mask"].squeeze(-1).cpu().numpy() <= 0] = 0
+                mask = sample["mask"].squeeze(-1).cpu().numpy()
+                depth[mask < .5 if config.tsdf_backend == "open3d-surface" else mask <= 0] = 0
             rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
                 o3d.geometry.Image(color),
                 o3d.geometry.Image(depth),
@@ -220,6 +251,9 @@ class TSDFExporter:
                 convert_rgb_to_intensity=False,
             )
             k = self.intrinsics(camera)
+            if config.tsdf_backend == "open3d-surface" and pipeline.method.name == "2dgs":
+                k = k.clone()
+                k[0, 2], k[1, 2] = (camera.width - 1) / 2, (camera.height - 1) / 2
             intrinsic = o3d.camera.PinholeCameraIntrinsic(
                 camera.width,
                 camera.height,
@@ -250,6 +284,13 @@ class TSDFExporter:
             },
         )
         mesh = volume.extract_triangle_mesh()
+        if config.tsdf_backend == "open3d-surface" and len(mesh.triangles):
+            labels, sizes, _ = mesh.cluster_connected_triangles()
+            sizes = np.asarray(sizes)
+            threshold = max(config.min_component_faces, np.sort(sizes)[-min(50, len(sizes))])
+            mesh.remove_triangles_by_mask(sizes[np.asarray(labels)] < threshold)
+            mesh.remove_unreferenced_vertices()
+            mesh.remove_degenerate_triangles()
         vertices = np.asarray(mesh.vertices)
         faces = np.asarray(mesh.triangles)
         if not len(faces):
@@ -262,6 +303,7 @@ class TSDFExporter:
             "voxel_size": config.voxel_size,
             "truncation": config.truncation,
             "mask_background": config.mask_background,
+            "depth_max": config.depth_max,
             "path": str(path),
         }
 
@@ -288,6 +330,23 @@ exporters.register("milo", _milo_exporter)
 
 
 @torch.no_grad()
+def _stochastic_exporter():
+    from .methods.stochastic_mesh import StochasticMesh
+    return StochasticMesh()
+
+
+exporters.register("sof", _stochastic_exporter)
+exporters.register("gggs", _stochastic_exporter)
+
+
+def _sdf_exporter():
+    from .methods.joint_sdf import SDFMesh
+    return SDFMesh()
+
+
+exporters.register("gsdf", _sdf_exporter)
+
+
 def export_pipeline(pipeline, output, config=None):
     config = config or pipeline.config.export
     output = Path(output).resolve()
@@ -301,11 +360,12 @@ def export_pipeline(pipeline, output, config=None):
         )
 
     wait_for_capacity(pipeline.config, stage, check_gpu=False)
-    representation = pipeline.save_representation(output)
-    manifest.record(
-        representation["path"], "FINAL", "trained scene representation", state="READY"
-    )
-    kind = pipeline.method.exporter if config.kind == "method" else config.kind
+    kind = pipeline.method.exporter if config.kind in ("method", "mesh") else config.kind
+    if config.kind != "mesh" or kind == "gaussians":
+        representation = pipeline.save_representation(output)
+        manifest.record(
+            representation["path"], "FINAL", "trained scene representation", state="READY"
+        )
     if kind == "gaussians":
         report = {"exporter": "gaussians", **representation}
     else:

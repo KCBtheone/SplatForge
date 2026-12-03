@@ -1,6 +1,6 @@
 """Source-owned sampling replay for legacy checkpoints.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 Replays RNG consumption only; it does not replay or invent optimizer updates.
 """
 from __future__ import annotations

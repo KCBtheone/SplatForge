@@ -34,8 +34,10 @@ def proposed_depth_xy_bridge(ray_t,xy,plane):
 
 def homogeneous_quaternion_matrix32(quats):
     """Original clamped normalized-quaternion rotation, no sqrt/square roundtrip."""
-    if quats.dtype!=torch.float32:raise ValueError('homogeneous quaternion requires float32')
-    w,x,y,z=quats.unbind(-1);den=quats.square().sum(-1).clamp_min(1e-24)
+    if quats.dtype!=torch.float32:
+        raise ValueError('homogeneous quaternion requires float32')
+    w,x,y,z=quats.unbind(-1)
+    den=quats.square().sum(-1).clamp_min(1e-24)
     return (torch.stack((den-2*(y*y+z*z),2*(x*y-w*z),2*(x*z+w*y),
         2*(x*y+w*z),den-2*(x*x+z*z),2*(y*z-w*x),
         2*(x*z-w*y),2*(y*z+w*x),den-2*(x*x+y*y)),dim=-1)/den[:,None]).reshape(-1,3,3)
@@ -43,27 +45,36 @@ def homogeneous_quaternion_matrix32(quats):
 
 def exact_basis_ray_geometry(means,quats,scales,view,K,*,width,height,homogeneous_quaternion=False):
     """Explicit float32 basis solve of the original regularized geometry equations."""
-    if means.dtype != torch.float32:raise ValueError('exact-basis actual geometry requires float32')
-    if homogeneous_quaternion:rot=homogeneous_quaternion_matrix32(quats)
+    if means.dtype != torch.float32:
+        raise ValueError('exact-basis actual geometry requires float32')
+    if homogeneous_quaternion:
+        rot=homogeneous_quaternion_matrix32(quats)
     else:
         w,x,y,z=F.normalize(quats,dim=-1).unbind(-1)
         rot=torch.stack((1-2*(y*y+z*z),2*(x*y-w*z),2*(x*z+w*y),
             2*(x*y+w*z),1-2*(x*x+z*z),2*(y*z-w*x),
             2*(x*z-w*y),2*(y*z+w*x),1-2*(x*x+y*y)),dim=-1).reshape(-1,3,3)
-    R=view[:3,:3];U=R@rot;A=R@(rot*scales[:,None,:]);gram=A@A.transpose(-1,-2)
+    R=view[:3,:3]
+    U=R@rot
+    A=R@(rot*scales[:,None,:])
+    gram=A@A.transpose(-1,-2)
     lam=(1e-6*gram.diagonal(dim1=-2,dim2=-1).sum(-1).clamp_min(1e-8)).clamp_min(1e-8)
-    m=means@R.T+view[:3,3];fx,fy,cx,cy=K[0,0],K[1,1],K[0,2],K[1,2]
+    m=means@R.T+view[:3,3]
+    fx,fy,cx,cy=K[0,0],K[1,1],K[0,2],K[1,2]
     u=(m[:,0]/m[:,2]).clamp(-(cx+.15*width)/fx,(width-cx+.15*width)/fx)
     v=(m[:,1]/m[:,2]).clamp(-(cy+.15*height)/fy,(height-cy+.15*height)/fy)
     h=torch.stack((u,v,torch.ones_like(u)),dim=-1)
     eye=torch.eye(3,dtype=U.dtype,device=U.device).expand(len(U),3,3)
     Ui=torch.linalg.solve(U,eye)
     P=torch.diag_embed(scales.square())+lam[:,None,None]*(Ui@Ui.transpose(-1,-2))
-    rhs=torch.linalg.solve(U,h[...,None]);t=torch.linalg.solve(P,rhs)
-    q=torch.linalg.solve(U.transpose(-1,-2),t)[...,0];n=F.normalize(q,dim=-1)
+    rhs=torch.linalg.solve(U,h[...,None])
+    t=torch.linalg.solve(P,rhs)
+    q=torch.linalg.solve(U.transpose(-1,-2),t)[...,0]
+    n=F.normalize(q,dim=-1)
     den=(n*h).sum(-1).clamp_min(1e-7)
     nj=torch.stack((1+v*v,-u*v,-u,-u*v,1+u*u,-v),dim=-1).reshape(-1,2,3)
-    ray_t=torch.linalg.vector_norm(m[:,2,None]*h,dim=-1);factor=ray_t/(1+u*u+v*v)
+    ray_t=torch.linalg.vector_norm(m[:,2,None]*h,dim=-1)
+    factor=ray_t/(1+u*u+v*v)
     plane=(nj@(n/den[:,None])[...,None])[...,0]*factor[:,None]/torch.stack((fx,fy))
     return torch.cat((ray_t[:,None],plane,-n),dim=-1)
 
@@ -78,18 +89,24 @@ def centered_l2_indexed32(xy,conic,opacity,ray_t,plane,gids,pids,pixels,K,width)
     starts=counts.cumsum(0)-counts
     ordinal=torch.arange(len(gids),device=gids.device)-torch.repeat_interleave(starts,counts)
     slots=groups*columns+ordinal
-    px=(pids%width).to(xy.dtype)+.5;py=(pids//width).to(xy.dtype)+.5
+    px=(pids%width).to(xy.dtype)+.5
+    py=(pids//width).to(xy.dtype)+.5
     delta=xy[gids]-torch.stack((px,py),-1)
     depth=ray_t[gids]+(delta*plane[gids]).sum(-1)
-    dx,dy=delta.detach().unbind(-1);a,b,c=conic[gids].detach().unbind(-1)
+    dx,dy=delta.detach().unbind(-1)
+    a,b,c=conic[gids].detach().unbind(-1)
     alpha=(opacity[gids].detach()*torch.exp(-(.5*(a*dx*dx+c*dy*dy)+b*dx*dy))).clamp_max(.999)
     shape=(len(pixels),columns)
     depths=depth.new_zeros(len(pixels)*columns).index_copy(0,slots,depth).reshape(shape)
     alphas=alpha.new_zeros(len(pixels)*columns).index_copy(0,slots,alpha).reshape(shape)
     trans=torch.cat((torch.ones_like(alphas[:,:1]),(1-alphas).cumprod(-1)[:,:-1]),-1)
-    weight=(alphas*trans).detach();offset=depths-depths[:,:1].detach()
-    total=weight.sum(-1);first=(weight*offset).sum(-1);second=(weight*offset.square()).sum(-1)
-    x=(pixels%width).to(xy.dtype)+.5;y=(pixels//width).to(xy.dtype)+.5
+    weight=(alphas*trans).detach()
+    offset=depths-depths[:,:1].detach()
+    total=weight.sum(-1)
+    first=(weight*offset).sum(-1)
+    second=(weight*offset.square()).sum(-1)
+    x=(pixels%width).to(xy.dtype)+.5
+    y=(pixels//width).to(xy.dtype)+.5
     norm2=((x-K[0,2])/K[0,0]).square()+((y-K[1,2])/K[1,1]).square()+1
     return (2*(total*second-first.square())/norm2).clamp_min(0),weight,counts
 
@@ -127,9 +144,12 @@ class GsplatRadeMomentRenderer:
         self.exact_basis_geometry = exact_basis_geometry
         self.centered_l2 = centered_l2
         self.depth_xy_bridge = depth_xy_bridge
-        self.depth_readout=depth_readout;self.median_depth_readout_calls=0
-        if homogeneous_quaternion and not exact_basis_geometry:raise ValueError('homogeneous quaternion requires owned exact-basis geometry')
-        self.homogeneous_quaternion=homogeneous_quaternion;self.homogeneous_geometry_calls=0
+        self.depth_readout=depth_readout
+        self.median_depth_readout_calls=0
+        if homogeneous_quaternion and not exact_basis_geometry:
+            raise ValueError('homogeneous quaternion requires owned exact-basis geometry')
+        self.homogeneous_quaternion=homogeneous_quaternion
+        self.homogeneous_geometry_calls=0
         if cuda_geometry and not stable_geometry:
             raise ValueError("fused CUDA geometry requires the stable contract")
         self.ordered_adjoint_build_directory = ordered_adjoint_build_directory
@@ -241,10 +261,12 @@ class GsplatRadeMomentRenderer:
         if len(result) != (5 if self.stable_geometry else 8):
             raise RuntimeError("unexpected pinned RaDe-GS projection tuple")
         if getattr(self,'exact_basis_geometry',False):
-            radii=result[0];indices=torch.where((radii[0]>0).all(-1))[0]
+            radii=result[0]
+            indices=torch.where((radii[0]>0).all(-1))[0]
             value=exact_basis_ray_geometry(scene.means[indices],scene.quats[indices],scene.scales[indices],
                 camera.world_to_camera,camera.K,width=camera.width,height=camera.height,homogeneous_quaternion=getattr(self,'homogeneous_quaternion',False))
-            if getattr(self,'homogeneous_quaternion',False):self.homogeneous_geometry_calls+=1
+            if getattr(self,'homogeneous_quaternion',False):
+                self.homogeneous_geometry_calls+=1
             dense=value.new_zeros((len(scene.means),6)).index_copy(0,indices,value)
             return (*result[:5],dense[:,0][None].contiguous(),dense[:,1:3][None].contiguous(),dense[:,3:6][None].contiguous())
         if self.stable_geometry:
@@ -313,12 +335,14 @@ class GsplatRadeMomentRenderer:
 
     def centered_l2_tile(self,scene,camera,*,tile_xy):
         """Explicit bounded owned entry; does not replace render/default losses."""
-        if not getattr(self,'exact_basis_geometry',False):raise ValueError('explicit owned exact-basis entry required')
+        if not getattr(self,'exact_basis_geometry',False):
+            raise ValueError('explicit owned exact-basis entry required')
         if scene.means.device.type!='cuda' or scene.means.dtype!=torch.float32:
             raise ValueError('centered tile requires CUDA float32')
         from gsplat.cuda._wrapper import rasterize_to_indices_in_range
         radii,xy,z,conic,comp,ray_t,plane,normal=self.geometry(scene,camera)
-        tile=self.config.tile_size;tx,ty=tile_xy
+        tile=self.config.tile_size
+        tx,ty=tile_xy
         if tile!=16 or tx<0 or ty<0 or (tx+1)*tile>camera.width or (ty+1)*tile>camera.height:
             raise ValueError('one complete original16x16tile required')
         x=torch.arange(tx*tile,(tx+1)*tile,device=xy.device)
@@ -327,8 +351,10 @@ class GsplatRadeMomentRenderer:
         _,intersections,flatten=self.intersections(xy,radii,z,tile,math.ceil(camera.width/tile),math.ceil(camera.height/tile),packed=False)
         offsets=self.offsets(intersections,1,math.ceil(camera.width/tile),math.ceil(camera.height/tile))
         opacity=scene.opacities[None]
-        if comp is not None:opacity=opacity*comp
-        initial=xy.new_zeros((1,camera.height,camera.width));initial.reshape(-1)[pixels]=1
+        if comp is not None:
+            opacity=opacity*comp
+        initial=xy.new_zeros((1,camera.height,camera.width))
+        initial.reshape(-1)[pixels]=1
         gids,pids,cids=rasterize_to_indices_in_range(0,2147483647,initial,xy.detach(),conic.detach(),opacity.detach(),camera.width,camera.height,tile,offsets,flatten)
         value,weights,counts=centered_l2_indexed32(xy[0],conic[0],opacity[0],ray_t[0],plane[0],gids,pids,pixels,camera.K,camera.width)
         return value,dict(gids=gids,pids=pids,pixels=pixels,weights=weights,counts=counts,
@@ -340,15 +366,18 @@ class GsplatRadeMomentRenderer:
         initial=xy.new_ones((1,camera.height,camera.width))
         gids,pids,_=rasterize_to_indices_in_range(0,2147483647,initial,xy.detach(),conic.detach(),opacity.detach(),
             camera.width,camera.height,self.config.tile_size,offsets,flatten)
-        values=[];size=camera.width*camera.height
+        values=[]
+        size=camera.width*camera.height
         def reduction(*args):return centered_l2_indexed32(*args)[0]
         for begin in range(0,size,4096):
-            end=min(size,begin+4096);keep=(pids>=begin)&(pids<end)
+            end=min(size,begin+4096)
+            keep=(pids>=begin)&(pids<end)
             pixels=torch.arange(begin,end,device=xy.device)
             args=(xy[0],conic[0],opacity[0],ray_t[0],plane[0],gids[keep],pids[keep],pixels,camera.K,camera.width)
             value=checkpoint(reduction,*args,use_reentrant=False,preserve_rng_state=False) if torch.is_grad_enabled() and ray_t.requires_grad else reduction(*args)
             values.append(value)
-        self.centered_event_count=len(gids);self.centered_chunk_count=len(values)
+        self.centered_event_count=len(gids)
+        self.centered_chunk_count=len(values)
         return torch.cat(values).reshape(camera.height,camera.width,1)
 
     def render(self, scene, camera, *, selected=None):
@@ -401,8 +430,10 @@ class GsplatRadeMomentRenderer:
         if getattr(self,'centered_l2',False):
             variance=self.centered_l2_image(xy,conics,opacity,ray_t,planes,camera,offsets,ids)
             if self.depth_readout=='median':
-                depth=median[0];self.median_depth_readout_calls+=1
-            else:depth=znum[0]/alpha[0].clamp_min(1e-8)
+                depth=median[0]
+                self.median_depth_readout_calls+=1
+            else:
+                depth=znum[0]/alpha[0].clamp_min(1e-8)
             return RenderOutput(rgb[0],alpha[0],depth,F.normalize(nnum[0],dim=-1),None,
                 variance,median[0],torch.zeros_like(alpha[0]),torch.zeros_like(alpha[0]),xy,radii[0].amax(-1),
                 normal_numerator=nnum[0],distortion_profile='l2')

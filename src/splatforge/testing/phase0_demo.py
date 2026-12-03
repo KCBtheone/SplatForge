@@ -9,7 +9,7 @@ from pathlib import Path
 
 import torch
 
-from ..core.digests import hash_file, hash_path
+from ..core.digests import hash_file
 from ..core.policy import ExecutionPolicy
 from ..providers.torch.testing.scale_shift import (
     IMPLEMENTATION_ID,

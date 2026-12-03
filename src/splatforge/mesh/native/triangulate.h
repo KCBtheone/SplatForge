@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Exact-sign ear clipping and visible bridges for planar polygons with holes.
 static int ring_sign(const std::vector<int64_t>&r,const std::vector<V>&v,int k){
     int x=(k+1)%3,y=(k+2)%3;D sum;V origin=v[r[0]];

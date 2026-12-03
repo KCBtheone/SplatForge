@@ -105,7 +105,8 @@ def recovery_state(model,optimizer):
 
 def checkpoint_recovery_state(payload):
     prefix='decoupled_appearance.'
-    values=payload['pipeline']['model'];optimizer=payload['optimizer']
+    values=payload['pipeline']['model']
+    optimizer=payload['optimizer']
     result=dict(model={k[len(prefix):]:v.detach().cpu().clone() for k,v in values.items()
                       if k.startswith(prefix)},groups=[])
     if not result['model'] or not payload['config']['model'].get('paper_decoupled_appearance'):
@@ -115,26 +116,40 @@ def checkpoint_recovery_state(payload):
             result['groups'].append(dict(name=group['name'],lr=group['lr'],states=[
                 {k:v.detach().cpu().clone() if isinstance(v,torch.Tensor) else v
                  for k,v in optimizer['state'][index].items()} for index in group['params']]))
-    if len(result['groups'])!=2:raise ValueError('Missing actual appearance optimizer groups')
+    if len(result['groups'])!=2:
+        raise ValueError('Missing actual appearance optimizer groups')
     return result
 
 
 def restore_guard(model,optimizer,expected):
-    actual=recovery_state(model,optimizer);bad=0;maximum=0.
+    actual=recovery_state(model,optimizer)
+    bad=0
+    maximum=0.
     def same(a,b):
         nonlocal bad,maximum
         if isinstance(a,dict) and isinstance(b,dict):
-            if a.keys()!=b.keys():bad+=1;return
-            for key in a:same(a[key],b[key])
+            if a.keys()!=b.keys():
+                bad+=1
+                return
+            for key in a:
+                same(a[key],b[key])
         elif isinstance(a,list) and isinstance(b,list):
-            if len(a)!=len(b):bad+=1;return
-            for x,y in zip(a,b):same(x,y)
+            if len(a)!=len(b):
+                bad+=1
+                return
+            for x,y in zip(a,b):
+                same(x,y)
         elif isinstance(a,torch.Tensor) and isinstance(b,torch.Tensor):
-            if a.shape!=b.shape or a.dtype!=b.dtype:bad+=1;return
-            error=(a-b).abs();maximum=max(maximum,float(error.max()))
+            if a.shape!=b.shape or a.dtype!=b.dtype:
+                bad+=1
+                return
+            error=(a-b).abs()
+            maximum=max(maximum,float(error.max()))
             bad+=int((error>3e-5+3e-4*b.abs()).sum())
-            if not bool(torch.isfinite(a).all()):bad+=1
-        elif a!=b:bad+=1
+            if not bool(torch.isfinite(a).all()):
+                bad+=1
+        elif a!=b:
+            bad+=1
     same(actual,expected)
     return dict(passed=bad==0,bad=bad,max_abs=maximum,
         groups=[g['name'] for g in actual['groups']],scope='Actual CNN/embedding and original Adam state readback after Trainer checkpoint/setup;original tolerance,no byte/hash comparison')

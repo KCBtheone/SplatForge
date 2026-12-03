@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Owned error-free expansion arithmetic for the ordinary-exponent exact path.
 // Extreme exponents use the arbitrary-precision dyadic path in geometry.cpp.
 struct Expansion {

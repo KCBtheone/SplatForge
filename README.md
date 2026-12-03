@@ -4,16 +4,10 @@ SplatForge provides geometry, rendering, and optimization operators for
 Gaussian Splatting. Studio uses them in a shared workflow for training,
 evaluation, and surface extraction.
 
-[Download SplatForge 0.0.1a3](https://github.com/KCBtheone/SplatForge/releases/tag/v0.0.1a3).
+[Download SplatForge v0.1.1](https://github.com/KCBtheone/SplatForge/releases/tag/v0.1.1).
 The release includes a Python wheel and source distribution. See the
 [Studio guide](docs/studio/PUBLIC_GUIDE.md) for method presets and inputs, and the
 [CUDA setup guide](docs/releases/pgsr-preview.md) for PGSR and Unbiased Surfel.
-
-Studio provides a common workflow for configuring methods, training, resuming
-from checkpoints, and exporting meshes. The preview includes PGSR, Unbiased
-Surfel, GOF, VCR-GauS, AmbiSuR TNT, AmbiSuR, RaDe-GS, and MILo.
-GOF currently runs noticeably slower than the original implementation, and
-speed improvements are in progress.
 
 ## What we are building
 
@@ -214,6 +208,10 @@ alongside images, maps, and scene representations.
 
 ## Explore the code
 
+Studio includes experimental RaDe-GS, AmbiSuR, AmbiSuR TNT, GOF, MILo,
+PAGaS, 2DGS, SOF, GGGS, SoftGS, mesh-bound SuGaR, QGS, GSDF, VCR-GauS,
+PGSR, and Unbiased Surfel recipes.
+
 | Source | Start here |
 | --- | --- |
 | [Gaussian operators](src/splatforge/gaussian/) | Versioned entry points and [tensor contracts](src/splatforge/gaussian/semantics.json) |
@@ -228,8 +226,12 @@ alongside images, maps, and scene representations.
 
 RaDe-GS optionally integrates a pinned gsplat port. AmbiSuR and GOF use
 paper-derived Torch operators. AmbiSuR TNT uses an independent Triton renderer
-and scene-specific Tanks and Temples settings. MILo uses reference
-implementations for mesh topology and rasterization. See the
+and scene-specific Tanks and Temples settings. The Studio implementations of
+PAGaS, 2DGS, QGS, SOF, GGGS, SoftGS, SuGaR and GSDF run locally with
+PyTorch and the Studio dependencies. These experimental recipes include
+per-pixel depth refinement, plane and quadratic ray intersections, stochastic
+transmittance, control-point editing, mesh-bound Gaussians and joint neural
+SDF training. MILo uses Studio's mesh renderer and SciPy topology. See the
 [Studio guide](docs/studio/PUBLIC_GUIDE.md)
 and [dependency notes](THIRD_PARTY.md) for the requirements of each recipe.
 
@@ -291,16 +293,13 @@ workflows. Paper benchmark parity, real-scene quality acceptance, and arbitrary
 cross-method compatibility are not established by those checks. Accelerated
 backends require their own numerical and performance validation.
 
-The [source preview](https://github.com/KCBtheone/SplatForge/releases/tag/v0.0.1a3)
-provides the source tree, Python source distribution, and installable wheel.
-
 ## Documentation and development
 
 - [Studio guide](docs/studio/PUBLIC_GUIDE.md): inputs, backends, plugins, and exports.
 - [Studio architecture](docs/adr/0004-modular-surface-studio.md).
 - [Roadmap](docs/ROADMAP.md): feasibility work, the first operator library, and later expansion.
 - [Source and dependency notes](THIRD_PARTY.md).
-- [Preview release notes](docs/releases/0.0.1a3.md).
+- [v0.1.1 release notes](docs/releases/0.1.1.md).
 - [Preparing a public preview](docs/releases/README.md).
 - [Contributing](CONTRIBUTING.md).
 
@@ -311,13 +310,14 @@ python -m pip install -e '.[studio,test]'
 python tools/quality/run_phase0_checks.py
 ```
 
-The Phase 0 checks cover the feasibility-stage implementation. CUDA backends
-require separate environment and GPU validation. The release notes describe
-verification for the tagged `v0.0.1a3` release.
-
 ## License
 
-SplatForge's original source is licensed under [Apache-2.0](LICENSE).
-Optional dependencies retain their own licenses and notices. See
-[NOTICE](NOTICE) and [THIRD_PARTY.md](THIRD_PARTY.md) for attribution and the
-scope of this source distribution.
+In v0.1.1, SplatForge's original code and documentation use
+[PolyForm Noncommercial License 1.0.0](LICENSES/PolyForm-Noncommercial-1.0.0.txt).
+For commercial licensing, contact [KCBtheone](https://github.com/KCBtheone).
+
+The gsplat-derived rasterization code in Studio and the standalone CUDA
+companion retains its [Apache-2.0 license](LICENSES/Apache-2.0.txt).
+See [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY.md](THIRD_PARTY.md)
+for the license scope and attribution. The v0.0.1a3 release was distributed
+under Apache-2.0.

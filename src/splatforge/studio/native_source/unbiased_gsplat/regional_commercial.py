@@ -1,6 +1,6 @@
 """Independent commercial regional composition and loss operators.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 This explicitly retains two aggregate layers, not cross-primitive sorting.
 """
 from __future__ import annotations
@@ -42,7 +42,8 @@ def native_visibility(layers: dict, hair_family: str = 'pgsr', *, selected_surfe
         return {key:torch.ones_like(layer['valid']) for key,layer in layers.items()}
     if set(layers)!={'pgsr','unbiased'}:
         raise ValueError('Joint native visibility requires both known families')
-    hf,bf=native_family_roles(hair_family);hair,body=layers[hf],layers[bf]
+    hf,bf=native_family_roles(hair_family)
+    hair,body=layers[hf],layers[bf]
     hair_front=hair['valid']&(~body['valid']|(hair['depth']<=body['depth']))
     visibility={hf:~(body['valid']&(body['alpha']>=.5)&~hair_front),
                 bf:~(hair['valid']&(hair['alpha']>=.5)&hair_front)}

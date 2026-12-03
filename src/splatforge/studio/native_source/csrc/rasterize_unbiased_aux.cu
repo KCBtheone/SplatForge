@@ -1,7 +1,11 @@
-// Fused unbiased auxiliaries inside a 2DGS-style tile raster loop.
-// Loop structure follows Apache-2.0 gsplat RasterizeToPixels2DGS.
-// Depth/G/corrected-depth/convergence math is SPEC.md, independently written.
-// No Unbiased_Surfel or PGSR source.
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND Apache-2.0
+// SPDX-FileCopyrightText: 2026 SplatForge contributors
+// SPDX-FileCopyrightText: 2023 The Nerfstudio Team and contributors
+//
+// The tile raster loop follows gsplat RasterizeToPixels2DGS
+// (https://github.com/nerfstudio-project/gsplat). The gsplat-derived
+// portions retain Apache-2.0. SplatForge's depth, weight, corrected-depth
+// and convergence changes and their gradients use PolyForm Noncommercial 1.0.0.
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
@@ -146,11 +150,7 @@ __global__ void rasterize_unbiased_aux_fwd_kernel(
     const int32_t tr = threadIdx.y * blockDim.x + threadIdx.x;
     const int32_t num_batches = (range_end - range_start + block_size - 1) / block_size;
 
-    // LIMITATION (v2 note, no ABI change): flatten_ids holds per-image Gaussian
-    // ids in [0, N), but means2d/ray_transforms/opacities are flattened [I*N].
-    // Indexing g directly is only exact for a single image (I == 1). The Python
-    // wrapper now rejects I != 1. A general fix needs an explicit num_gaussians
-    // kernel arg and base = image_id * N + g (deferred to the next rebuild).
+    // flatten_ids indexes the flattened means, ray transforms, and opacities.
     extern __shared__ float smem[];
     int32_t* id_batch = reinterpret_cast<int32_t*>(smem);
     float* xy_opac = reinterpret_cast<float*>(id_batch + block_size);  // 3 per
@@ -400,7 +400,6 @@ __global__ void rasterize_unbiased_aux_bwd_kernel(
         int32_t batch_start = range_start + block_size * b;
         int32_t idx = batch_start + tr;
         if (idx < range_end) {
-            // Same single-image limitation as the forward kernel (see note above).
             int32_t g = flatten_ids[idx];
             id_batch[tr] = g;
             xy_opac[tr * 3 + 0] = means2d[g * 2 + 0];

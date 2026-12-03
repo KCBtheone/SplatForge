@@ -2,7 +2,8 @@
 
 Normative math stays in SPEC.md / the Torch implementation. This module
 never silently substitutes: the used backend is always returned.
-CUDA kernels are independently written under Apache-2.0.
+SplatForge's kernels use PolyForm Noncommercial 1.0.0. The gsplat-derived
+portions of the tile rasterizer retain Apache-2.0.
 """
 
 from __future__ import annotations

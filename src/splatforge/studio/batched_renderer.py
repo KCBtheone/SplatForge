@@ -674,7 +674,8 @@ class BatchedTorchRenderer:
                 if stream is not None:
                     stream.wait_stream(current_stream)
                     for value in (*operands,selection,background):
-                        if isinstance(value,torch.Tensor) and value.is_cuda:value.record_stream(stream)
+                        if isinstance(value,torch.Tensor) and value.is_cuda:
+                            value.record_stream(stream)
                 with torch.cuda.stream(stream) if stream is not None else nullcontext():
                     output = (
                         # Tile equations are deterministic. RNG preservation would
@@ -693,14 +694,17 @@ class BatchedTorchRenderer:
                         if torch.is_grad_enabled() and not self.compiled and self.native_primal_pullback is None
                         else render_batch(*operands)
                     )
-                    if stream is not None:output.record_stream(current_stream)
+                    if stream is not None:
+                        output.record_stream(current_stream)
                     for row, (tile_index, _) in enumerate(batch):
                         tiles[tile_index] = output[row].reshape(height, width, -1)
                 stream_batch_index+=1
                 if streams and stream_batch_index%4==0:
-                    for lane in streams:current_stream.wait_stream(lane)
+                    for lane in streams:
+                        current_stream.wait_stream(lane)
         if streams:
-            for lane in streams:current_stream.wait_stream(lane)
+            for lane in streams:
+                current_stream.wait_stream(lane)
         rows = []
         columns = (camera.width + tile_size - 1) // tile_size
         for start in range(0, len(tiles), columns):

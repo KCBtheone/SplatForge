@@ -1,0 +1,191 @@
+"""Surface representations using the Studio optimizer, checkpoint and densifier."""
+
+from pathlib import Path
+from dataclasses import replace
+import math
+
+import torch
+
+from ...mesh.io import write_gaussians
+from ..model import GaussianScene
+from ..densification import GaussianDensifier
+from ...providers.torch.gaussian.reference import rotation_matrix
+from ..pipeline import GaussianPipeline
+from ..renderers import GaussianView
+
+
+class PreviewQuadrics(GaussianScene):
+    def __init__(self, points, colors, config, n_views):
+        super().__init__(points, colors, config, n_views)
+        # Two signed tangent axes allow elliptic and hyperbolic patches. A
+        # shallow initial cap gives the depth data leverage over curvature.
+        with torch.no_grad():
+            self.params["log_scales"][:, 2] -= 2.0
+        self.params["axis_sign"] = torch.nn.Parameter(torch.ones_like(points))
+
+    def parameter_groups(self, config):
+        groups = super().parameter_groups(config)
+        groups.append(
+            {
+                "name": "axis_sign",
+                "lr": config.scales_lr,
+                "params": [self.params["axis_sign"]],
+            }
+        )
+        return groups
+
+    @property
+    def signed_scales(self):
+        return self.params["log_scales"].exp() * self.params["axis_sign"].tanh()
+
+
+class Quadrics(PreviewQuadrics):
+    def __init__(self, points, colors, config, n_views):
+        GaussianScene.__init__(self, points, colors, config, n_views)
+        raw = self.params["log_scales"]
+        with torch.no_grad():
+            raw.clamp_(min=math.log(math.sqrt(1e-7) * config.initial_scale))
+            raw[:, 2] = math.log(1e-4)
+            raw.sub_(math.log(math.tanh(1.)))
+            self.params["quats"].uniform_(0., 1.)
+        self.params["axis_sign"] = torch.nn.Parameter(torch.ones_like(points))
+
+    @property
+    def scales(self):
+        return self.signed_scales.abs()
+
+
+class SurfaceDensifier(GaussianDensifier):
+    def split_children(self, model, split):
+        parents = split.repeat(2)
+        local = torch.randn_like(model.means[parents]) * model.scales[parents]
+        offset = (rotation_matrix(model.quats[parents]) @ local[..., None]).squeeze(-1)
+        return parents, model.means[parents] + offset, model.params["log_scales"][parents] - math.log(1.6)
+
+
+class GaussianDisks(GaussianScene):
+    """Oriented disks have two trainable tangent widths."""
+
+    def __init__(self, points, colors, config, n_views):
+        super().__init__(points, colors, config, n_views)
+        widths = self.params["log_scales"].detach()[:, :2].clone()
+        widths.clamp_(min=math.log(math.sqrt(1e-7) * config.initial_scale))
+        self.params["log_scales"] = torch.nn.Parameter(widths)
+        with torch.no_grad():
+            self.params["quats"].uniform_()
+
+    @property
+    def scales(self):
+        widths = self.params["log_scales"].exp()
+        return torch.nn.functional.pad(widths, (0, 1))
+
+
+class SurfacePipeline(GaussianPipeline):
+    def __init__(self, config, method):
+        if method.name == "qgs":
+            if config.render.behavior == "author":
+                self.model_type = Quadrics
+                self.densifier_type = SurfaceDensifier
+            else:
+                self.model_type = PreviewQuadrics
+        elif method.name == "2dgs" and config.render.behavior == "author":
+            self.model_type = GaussianDisks
+            self.densifier_type = SurfaceDensifier
+        super().__init__(config, method)
+        self.filter_sigma = None
+        stochastic_filter = method.name in ("gggs", "sof") and config.render.behavior == "author" and config.render.filter_3d
+        if stochastic_filter or method.name == "gof":
+            self.densifier.defer_opacity_reset = True
+            self.filter_cameras = []
+            for index in self.data.train_indices:
+                camera = self.data.frames[index].camera
+                width = max(1, camera.width // config.data.downscale)
+                height = max(1, camera.height // config.data.downscale)
+                K = camera.K.to(self.model.means).clone()
+                K[0] *= width / camera.width
+                K[1] *= height / camera.height
+                self.filter_cameras.append(replace(camera, width=width, height=height, K=K,
+                                                   world_to_camera=camera.world_to_camera.to(K)))
+            self.refresh_filter()
+        if method.name in ("qgs", "2dgs") and config.render.behavior == "author":
+            self.densifier.opacity_reset_max = .01
+
+    def update_learning_rates(self, step, optimizer):
+        # Studio counts completed updates; the paper trainers number the next
+        # update from one when advancing SH degree and position annealing.
+        shift = int(self.method.name == "gof" or self.config.render.behavior == "author")
+        super().update_learning_rates(step + shift, optimizer)
+
+    def gaussian_view(self):
+        view = GaussianView.from_model(self.model)
+        if self.filter_sigma is not None:
+            from ...integrations.radegs_filter3d import convolve_fields
+
+            view.scales, view.opacities = convolve_fields(view.scales, view.opacities, self.filter_sigma)
+        if self.method.name == "qgs":
+            view.signed_scales = self.model.signed_scales
+            view.scales = view.signed_scales.abs()
+        return view
+
+    def refresh_filter(self):
+        from .stochastic_filter import training_sigma
+
+        self.filter_sigma = training_sigma(self.model.means, self.filter_cameras, self.method.name)
+
+    def after_step(self, step, optimizer):
+        previous = self.model.means
+        super().after_step(step, optimizer)
+        if self.filter_sigma is not None:
+            d = self.config.densify
+            changed = self.model.means is not previous
+            scheduled = (d.enabled and d.start < step < d.stop and step % d.interval == 0)
+            late = d.stop < step < self.config.train.steps - 100 and step % 100 == 0
+            if changed or scheduled or late:
+                self.refresh_filter()
+            white_start = step == d.start and tuple(self.config.render.background) == (1., 1., 1.)
+            periodic = d.reset_opacity_every > 0 and step % d.reset_opacity_every == 0
+            if (self.method.name in ("sof", "gggs", "gof") and d.enabled and 0 < step < d.stop
+                    and (white_start or periodic)):
+                from .stochastic_filter import reset_peak
+
+                reset_peak(self.model, self.filter_sigma, optimizer, self.method.name)
+
+    def state_dict(self):
+        state = super().state_dict()
+        if self.filter_sigma is not None:
+            state["filter_3d_sigma"] = self.filter_sigma
+        return state
+
+    def load_state_dict(self, state):
+        super().load_state_dict(state)
+        if self.filter_sigma is not None:
+            sigma = state.get("filter_3d_sigma")
+            if sigma is None or sigma.shape != (self.model.count,):
+                raise ValueError("missing or mismatched stochastic 3D filter in checkpoint")
+            if not torch.isfinite(sigma).all() or (sigma < 0).any():
+                raise ValueError("invalid stochastic 3D filter width in checkpoint")
+            self.filter_sigma = sigma.to(self.model.means)
+
+    def _render(self, renderer, camera, **kwargs):
+        view = self.gaussian_view()
+        render_camera = camera
+        if self.method.name in ("2dgs", "gggs") and self.config.render.behavior == "author":
+            from ..vcr_renderer import centred_intrinsic
+            render_camera = replace(camera, K=centred_intrinsic(camera).to(camera.K))
+        return renderer(view, render_camera, **kwargs).bind_inputs(camera, view.means)
+
+    def save_representation(self, output):
+        if self.filter_sigma is not None:
+            path = Path(output) / "gaussians.ply"
+            write_gaussians(path, self.model, filter_sigma=self.filter_sigma)
+            return {"kind": "gaussians", "count": self.model.count, "path": str(path), "filter3d_baked": True}
+        if self.method.name not in ("2dgs", "qgs"):
+            return super().save_representation(output)
+        path = Path(output) / "gaussians.ply"
+        scales = self.model.params["log_scales"]
+        if self.method.name == "2dgs":
+            scales = scales[:, :2]
+        else:
+            scales = torch.cat((scales, self.model.params["axis_sign"]), -1)
+        write_gaussians(path, self.model, scale_parameters=scales)
+        return {"kind": self.method.name, "count": self.model.count, "path": str(path)}

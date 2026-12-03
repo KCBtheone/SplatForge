@@ -7,14 +7,13 @@ from .config import StudioConfig
 
 @dataclass
 class MiloConfig:
-    # The paper does not publish a single cross-scene base population size.
-    # This is our explicit development setting, not an attributed author default.
-    pivot_gaussians: int = 100_000
+    # The default extraction budget is 5.4M sites, nine per selected Gaussian.
+    pivot_gaussians: int = 600_000
     variant: str = 'base'
     topology_backend: str = 'scipy-cpu-reference'
     mesh_backend: str = 'torch-polygon-reference'
-    photometric_reduction: str = 'pixel-sum-channel-mean'
-    sdf_initialization_scale: str = 'observed-global-absmax'
+    photometric_reduction: str = 'pixel-mean'
+    sdf_initialization_scale: str = 'camera-extent-tsdf'
 
 
 @dataclass
@@ -30,7 +29,8 @@ class MiloStudioConfig(StudioConfig):
             raise ValueError('milo.pivot_gaussians must be a positive integer')
         if self.milo.topology_backend != 'scipy-cpu-reference' or self.milo.mesh_backend != 'torch-polygon-reference':
             raise ValueError('MILo topology/mesh backends must be explicitly implemented')
-        if self.milo.photometric_reduction != 'pixel-sum-channel-mean' or self.milo.sdf_initialization_scale != 'observed-global-absmax':
+        profiles = {('pixel-mean', 'camera-extent-tsdf'), ('pixel-sum-channel-mean', 'observed-global-absmax')}
+        if (self.milo.photometric_reduction, self.milo.sdf_initialization_scale) not in profiles:
             raise ValueError('MILo reduction and SDF initialization cannot change silently')
         if (self.loss.ssim, self.loss.normal, self.loss.geometric_start, self.loss.depth_distortion, self.loss.multiview) != (.2, .05, 3000, 0., 0.):
             raise ValueError('MILo paper losses and the 3000-step normal start are fixed')

@@ -20,16 +20,16 @@ class RaDeGS(SurfaceMethod):
 
     def losses(self, pipeline, sample, output, step):
         if self.config.model.paper_decoupled_appearance:
-            return {"photometric":pipeline.model.decoupled_appearance.photometric_loss(
-                output.rgb,sample["image"],sample["index"],self.config.loss.ssim)}
-        return super().losses(pipeline,sample,output,step)
+            return {
+                "photometric": pipeline.model.decoupled_appearance.photometric_loss(
+                    output.rgb, sample["image"], sample["index"], self.config.loss.ssim
+                )
+            }
+        return super().losses(pipeline, sample, output, step)
 
     @classmethod
     def default_config(cls):
         config = super().default_config()
-        # Native moments remains an explicit experimental selection until its
-        # real geometry-output and update gates pass. Never promote a finite-
-        # only or RGB-only diagnostic into the default training backend.
         config.render.backend = "gsplat-radegs-moments"
         config.loss.normal = 0.05
         config.loss.geometric_start = 7000

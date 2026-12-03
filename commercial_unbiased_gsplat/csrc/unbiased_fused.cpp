@@ -1,4 +1,5 @@
-// Torch bindings for independently written fused kernels. Apache-2.0.
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Torch bindings for independently written fused kernels.
 #include <torch/extension.h>
 #include <vector>
 

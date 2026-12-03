@@ -7,7 +7,8 @@ import torch
 class _PaletteTensor:
     """Store original scalar values and their indices without rounding."""
     def __init__(self, values, indices):
-        self.values=values;self.indices=indices
+        self.values=values
+        self.indices=indices
 
     def decode(self):
         return self.values[self.indices.to(torch.int64)]
@@ -22,18 +23,27 @@ class _PaletteTensor:
 
 
 def _palette(value):
-    if value.dtype!=torch.float32:return value
-    if value.requires_grad:raise ValueError('View palettes require immutable input tensors')
+    if value.dtype!=torch.float32:
+        return value
+    if value.requires_grad:
+        raise ValueError('View palettes require immutable input tensors')
     values,indices=torch.unique(value,sorted=True,return_inverse=True)
-    if values.numel()>torch.iinfo(torch.uint8).max+1:return value
-    if values.numel()*values.element_size()+value.numel()>=value.numel()*value.element_size():return value
+    if values.numel()>torch.iinfo(torch.uint8).max+1:
+        return value
+    if values.numel()*values.element_size()+value.numel()>=value.numel()*value.element_size():
+        return value
     return _PaletteTensor(values.clone(),indices.to(torch.uint8).reshape(value.shape))
 
 
 class ViewTensorCache:
     def __init__(self, loader, converter, *, enabled=False, palette=False):
-        if palette and not enabled:raise ValueError('View palettes require the enabled input cache')
-        self.loader=loader;self.converter=converter;self.enabled=enabled;self.palette=palette;self.entries={}
+        if palette and not enabled:
+            raise ValueError('View palettes require the enabled input cache')
+        self.loader=loader
+        self.converter=converter
+        self.enabled=enabled
+        self.palette=palette
+        self.entries={}
 
     def _store(self,index):
         if index not in self.entries:
@@ -44,15 +54,18 @@ class ViewTensorCache:
             self.entries[index]=item
 
     def load(self,index):
-        if not self.enabled:return self.converter(self.loader(index))
+        if not self.enabled:
+            return self.converter(self.loader(index))
         self._store(index)
         item=self.entries[index]
-        if self.palette:return {key:value.decode() if isinstance(value,_PaletteTensor) else value for key,value in item.items()}
+        if self.palette:
+            return {key:value.decode() if isinstance(value,_PaletteTensor) else value for key,value in item.items()}
         return item
 
     def preload(self,indices):
         if self.enabled:
-            for index in indices:self._store(index)
+            for index in indices:
+                self._store(index)
 
     @property
     def bytes(self):

@@ -1,6 +1,6 @@
 """Opt-in host execution of permitted gsplat; tensor operators are unchanged.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 The original backward remains owned by the installed Apache-2.0 gsplat module.
 Only its function-local explicit host synchronization is suppressed. The real
 torch module and all synchronization outside that function are untouched.

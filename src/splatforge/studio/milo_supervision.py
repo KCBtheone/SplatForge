@@ -1,8 +1,4 @@
-"""MILo Eq. (4), (6)--(9) and input-rendered depth fusion.
-
-The primitives use the paper's sums. No implicit per-view/point normalization,
-GT labels, or detached Gaussian/mesh supervision is introduced here.
-"""
+"""MILo depth fusion, mesh supervision and occupancy losses."""
 
 from dataclasses import dataclass
 
@@ -57,6 +53,33 @@ def fuse_signed_distances(points, observations):
 
 
 @torch.no_grad()
+def fuse_pivot_tsdf(points, observations, truncation, *, binary=False):
+    total = points.new_zeros(len(points))
+    count = torch.zeros_like(total, dtype=torch.long)
+    inside = torch.ones_like(total, dtype=torch.bool) if binary else None
+    for observation in observations:
+        camera = observation.camera
+        xyz = camera_vertices(points, camera)
+        z = xyz[:, 2]
+        size = points.new_tensor([camera.width, camera.height])
+        pixels = xyz[:, :2] * camera.K.diag()[:2].to(points) / z.clamp_min(.01)[:, None] + (size - 1) / 2
+        valid = (z > .01) & (z < 100) & ((pixels >= 0) & (pixels <= size - 1)).all(-1)
+        grid = (2 * pixels / (size - 1).clamp_min(1) - 1).reshape(1, -1, 1, 2)
+        image = _depth_image(observation.depth).to(points)
+        depth = F.grid_sample(image[None, None], grid, mode='nearest' if binary else 'bilinear',
+                              padding_mode='border', align_corners=True).reshape(-1)
+        sdf = ((depth - z) / truncation).clamp_max(1)
+        valid &= (depth > 0) & (sdf >= -1) & torch.isfinite(depth)
+        if binary:
+            inside &= ~valid | (sdf < 0)
+        else:
+            total += torch.where(valid, sdf, 0.)
+        count += valid.long()
+    field = inside if binary else torch.where(count > 0, total / count.clamp_min(1), -1.)
+    return field, count
+
+
+@torch.no_grad()
 def raw_sdf_initialization(signed_distances, distance_scale):
     """Explicit distance scale; nearest representable interior tanh endpoints."""
     scale = torch.as_tensor(distance_scale, dtype=signed_distances.dtype, device=signed_distances.device)
@@ -98,6 +121,28 @@ def mesh_consistency_losses(gaussian_depth, depth_normal, mesh_render, valid):
     depth = torch.log1p(difference.abs()).sum()
     normal = volumetric_normal_loss(depth_normal, mesh_render.normals, valid)
     return {"mesh_depth": .05 * depth, "mesh_normal": .05 * normal}
+
+
+def mesh_image_means(gaussian_depth, gaussian_normal, mesh_render, scene_extent):
+    depth = _depth_image(mesh_render.depth)
+    rasterized = depth > 0
+    delta = (_depth_image(gaussian_depth) - depth).abs() / scene_extent
+    agreement = (gaussian_normal * mesh_render.normals).sum(-1).abs()
+    return {
+        "mesh_depth": .05 * torch.where(rasterized, torch.log1p(delta), 0).mean(),
+        "mesh_normal": .05 * torch.where(rasterized, 1 - agreement, 0).mean(),
+    }
+
+
+def occupancy_means(raw_sdf, interior_labels):
+    # Our pivot array stores the center first. With this signed-field
+    # parameterization s=tanh(raw), occupancy=(1-s)/2=sigmoid(-2*raw).
+    logits = -2 * raw_sdf
+    labels = interior_labels.to(logits)
+    center_penalty = (.5 - logits[:, 0].sigmoid()).relu().mean()
+    # The published code takes scalar BCE first, then the positive-label fraction.
+    label_penalty = F.binary_cross_entropy_with_logits(logits, labels) * labels.gt(.5).to(logits).mean()
+    return {"mesh_erosion": .005 * center_penalty, "mesh_interior": .005 * label_penalty}
 
 
 def sdf_regularizers(raw_sdf, interior_labels):

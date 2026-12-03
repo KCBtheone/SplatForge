@@ -118,12 +118,7 @@ class DenseNormalConsistencyResult:
 
 @dataclass(frozen=True)
 class MultiViewConsistencyResult:
-    """Paper-derived PGSR-style pairwise consistency diagnostics.
-
-    The result keeps both explicit reductions and the sampled pixel-domain
-    evidence used by the two losses.  It is intentionally independent of any
-    host trainer so the geometric contract can be tested on CPU fixtures.
-    """
+    """Per-pair PGSR consistency losses and the pixel samples used to compute them."""
 
     geometry_loss: Tensor
     photometric_loss: Tensor

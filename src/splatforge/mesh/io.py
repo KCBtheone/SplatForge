@@ -38,7 +38,7 @@ def write_mesh(path, vertices, faces):
         handle.write(records.tobytes())
 
 
-def write_gaussians(path, model, *, filter_sigma=None):
+def write_gaussians(path, model, *, filter_sigma=None, scale_parameters=None):
     """Write standard GS fields, optionally baking the saved RaDe 3D filter.
 
     A standard PLY viewer cannot restore the training-time filter cache. Passing
@@ -58,7 +58,7 @@ def write_gaussians(path, model, *, filter_sigma=None):
         .reshape(model.count, -1)
     )
     opacity = model.params["opacity_logits"].detach().cpu().numpy()[:, None]
-    scale = model.params["log_scales"].detach().cpu().numpy()
+    scale = (model.params["log_scales"] if scale_parameters is None else scale_parameters).detach().cpu().numpy()
     if filter_sigma is not None:
         import torch
         from ..integrations.radegs_filter3d import convolve_fields
@@ -87,7 +87,7 @@ def write_gaussians(path, model, *, filter_sigma=None):
         + [f"f_dc_{i}" for i in range(3)]
         + [f"f_rest_{i}" for i in range(rest.shape[1])]
         + ["opacity"]
-        + [f"scale_{i}" for i in range(3)]
+        + [f"scale_{i}" for i in range(scale.shape[1])]
         + [f"rot_{i}" for i in range(4)]
     )
     values = np.concatenate(

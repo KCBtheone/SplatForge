@@ -1,6 +1,6 @@
 """Independent commercial regional composition and loss operators.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 This explicitly retains two aggregate layers, not cross-primitive sorting.
 """
 from __future__ import annotations

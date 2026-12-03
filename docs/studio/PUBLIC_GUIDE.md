@@ -2,8 +2,8 @@
 
 Studio is the experimental application above SplatForge's operator runtime.
 RaDe-GS, AmbiSuR, GOF, MILo, and VCR-GauS share the Studio pipeline.
-AmbiSuR TNT, PGSR, and Unbiased Surfel use method-specific trainers through the same
-configuration, training, resume, and mesh export commands.
+The other recipes use method-specific stages through the same configuration,
+training, and export commands.
 
 ## Commands
 
@@ -19,9 +19,9 @@ sf-viewer --run outputs/run --host 127.0.0.1 --port 8080
 
 Training defaults to CUDA. Pass `--device cpu --backend torch` for a small CPU
 experiment. Configuration overrides use `--set section.field=value`; unknown
-fields fail explicitly. Use a new output directory for a new experiment and
-`--resume latest` for an existing run. Resume restores optimizer, RNG, and
-camera-sampling state; changing a method or loss requires a new experiment.
+fields fail explicitly. Use a new output directory for a new experiment.
+The shared trainer restores its optimizer, RNG, and camera-sampling state
+with `--resume latest`. The method sections describe the other resume modes.
 
 Set `TORCH_EXTENSIONS_DIR` to select the build directory for the optional
 native backends. On a host with a dedicated data volume, set
@@ -56,11 +56,119 @@ from the paper's prior-model configuration.
 | `radegs` | Per-pixel plane depth and normals, depth-normal consistency, optional distortion and multiview terms | `gsplat-radegs-moments` / TSDF |
 | `ambisur` | Ray-color ambiguity, SH filtering, prior supervision, gradient-isolated geometry constraints | Torch / TSDF |
 | `ambisur-tnt` | Scene-specific AmbiSuR training, aligned metric priors, multi-view LNCC, and bounded fusion | Triton / Open3D TSDF |
-| `gof` | Ray-Gaussian response, L1 distortion, opacity field, tetrahedral extraction | Torch / GOF isosurface |
+| `gof` | Ray-Gaussian response, normalized NDC depth distortion, opacity field and tetrahedral extraction | `gof-rays` / GOF isosurface |
 | `vcrgaus` | Tangent-plane depth, normal supervision and distortion | Native CUDA / TSDF |
 | `pgsr` | Planar Gaussians, depth normals and multiview consistency | `gsplat-pgsr` / TSDF |
 | `unbiased-surfel` | Corrected surfel depth and depth convergence | `unbiased-native` / TSDF |
 | `milo` | RaDe-GS-based Gaussian training and mesh-in-the-loop optimization | `torch-batched` and SciPy topology / optimized mesh |
+| `pagas` | Optimize positive depths along camera rays using multi-view Gaussian splats | `pixel-gaussians` / depth NPZ |
+| `2dgs` | Perspective-correct disk intersections, depth distortion and depth normals | `surface-rays` / TSDF or two-scale Gaussian PLY |
+| `sof` | One-sided ray vacancy and an edge-aware normal loss | `surface-rays` / tetrahedral mesh or Gaussian PLY |
+| `gggs` | Symmetric vacancy and implicit median-depth gradients | `surface-rays` / tetrahedral mesh or Gaussian PLY |
+| `softgs` | Source charts and sparse-control deformation of centers, covariance and SH | `softgs-charts` / source operator or edited PLY |
+| `sugar` | Optimize Gaussians attached to a triangle mesh | Torch / bound surface and Gaussian PLY |
+| `qgs` | Signed quadratic patches, ray intersections and geodesic attenuation | `surface-rays` / TSDF or six-scale-parameter PLY |
+| `gsdf` | Joint optimization of view-conditioned Gaussian anchors and a neural SDF | Torch / learned SDF mesh or Gaussian anchors and decoder weights |
+
+### Training and exporting the surface recipes
+
+Install `splatforge[studio]` and a PyTorch build for the selected device. The
+native defaults use Studio's Python implementations. CPU and CUDA use the same
+tensor operations. The tensor ray renderers are intended for development and
+bounded previews. Paper-quality reconstruction and full-scene training speed
+require separate evaluation.
+
+Install `splatforge[mesh]` for the default bounded QGS and 2DGS mesh export.
+QGS uses a 0.004-unit voxel, a 0.016-unit truncation band and a 3-unit depth
+limit. 2DGS estimates the depth limit from the training-camera focus and derives
+the voxel width from a resolution of 1024. Set `export.depth_max` explicitly
+for a camera rig with no measurable focus radius.
+
+```bash
+sf-train qgs --data /data/scene --output outputs/qgs
+sf-train --output outputs/qgs --resume latest
+sf-export --run outputs/qgs --kind gaussians
+sf-export --run outputs/qgs --kind mesh
+```
+
+The same commands apply to `2dgs`, `sof`, and `gggs`. QGS writes three
+log magnitudes and three signed-axis parameters in its PLY. 2DGS writes two
+tangent scales. SOF and GGGS evaluate their respective fields for tetrahedral
+extraction. Use `sf-eval --run outputs/qgs --split train` to evaluate training
+views. Use a held-out split to measure generalization.
+
+### PAGaS
+
+PAGaS resumes from completed per-view depth maps. If a run ends during
+one view, that view starts again from its input depth. Previously saved
+views retain their fitted depths when a later implementation resumes the run.
+
+Supply undistorted COLMAP cameras, RGB images and aligned camera-z NPZ files
+stored under each image stem with an `arr_0` array. A two-line-per-target
+`views.cfg` selects context images. Without it, the native recipe uses camera
+proximity. Depth training can use a sparse model with zero initial points.
+
+```bash
+sf-train pagas --data /data/scene --output outputs/pagas --set data.depth_folder=depth
+sf-export --run outputs/pagas --kind depth
+```
+
+`--steps` applies to each resolution. `data.target_view` selects one target
+by zero-based position. Refined depths are written under `refinement/depth/`.
+Resume at completed view boundaries with `--resume latest`.
+
+### SoftGS
+
+Build the source operator once and supply ordered target controls for each edit.
+The controls are N-by-3 NumPy arrays in source world coordinates. The source
+controls must span three dimensions. An existing mesh can be supplied directly.
+The `data.cameras` path takes Blender-style source transforms and requires
+the optional Open3D mesh dependency for TSDF fusion.
+
+```bash
+sf-train softgs --data /data/gaussians.ply --output outputs/softgs \
+  --set data.surface=/data/surface.ply --set data.source_controls=/data/source.npy
+sf-export --run outputs/softgs --kind edit --set export.target_controls=/data/target.npy
+```
+
+### SuGaR mesh-bound refinement
+
+Provide a surface mesh plus an initial Gaussian PLY and COLMAP cameras, or a
+vanilla 3DGS output directory with `cameras.json` and a point cloud at
+`data.initial_iteration`. The shared vertices move during refinement. Choose
+1, 3, 4 or 6 Gaussians per triangle. Export writes both representations.
+
+```bash
+sf-train sugar --data /data/scene --output outputs/sugar \
+  --set data.checkpoint=/data/vanilla-3dgs --set data.surface=/data/surface.ply
+sf-export --run outputs/sugar --kind gaussians
+```
+
+### GSDF
+
+`--steps` counts total optimizer updates, including `train.gaussian_warmup`.
+The mesh exporter requires at least one completed joint update. New runs use
+ten candidate Gaussians per anchor, view-conditioned decoders and a
+progressively activated trilinear hash grid. Choose the published scene
+family with `model.geometry_profile` (`tnt`, `dtu`, `db`, `mipnerf360`
+or `stump`). The default is `tnt`. Earlier checkpoints retain their saved
+decoder and Fourier encoding.
+
+```bash
+sf-train gsdf --data /data/scene --output outputs/gsdf
+sf-export --run outputs/gsdf --kind gaussians
+sf-export --run outputs/gsdf --kind mesh --set export.mesh_resolution=128
+```
+
+### Author implementation comparisons
+
+Existing runs retain the backend recorded in their configuration. To start an
+author-code comparison, explicitly select the matching backend. For PAGaS,
+2DGS, QGS, SOF, GGGS, SuGaR and GSDF the names are `pagas-gsplat`, `2dgs-cuda`,
+`qgs-cuda`, `sof-cuda`, `gggs-cuda`, `sugar-cuda` and `gsdf-cuda`. These
+paths require the author's matching checkout via `data.source_root` and the
+dependencies of that implementation. The SoftGS comparison backend is
+`softgs` and uses the external SoftGS installation.
 
 ### AmbiSuR TNT
 
@@ -215,10 +323,75 @@ The pipeline owns representation state and optimizer groups; the trainer
 handles the shared lifecycle. Operators and providers remain independently
 usable through the core runtime.
 
+## Targeted release tests
+
+| Case | What the test checks |
+| --- | --- |
+| Primitive geometry | Tilted and front-facing disks, signed curvature, a second forward intersection, depth ordering and partial opacity. Numerical derivatives are taken inside a fixed visibility region. |
+| Device agreement | With the same parameters and camera, compare RGB, alpha, depth and weighted gradients for positions, scales, orientation, opacity and SH on CPU and CUDA. |
+| Optimization and recovery | Compare interrupted and continuous updates, read Adam and sampler state, test mesh-stage activation, and exercise Gaussian densification with optimizer state present. |
+| PAGaS and SoftGS | Test a reconstruction with zero COLMAP points, missing overlap, view-level restart, source-camera fusion, rigid and nonrigid controls, thin covariance, SH transport and folded edits. |
+| SuGaR and GSDF | Test all four face layouts, Gaussian centers after vertex motion, gradient flow in each direction of reciprocal supervision, the warmup boundary and SDF mesh extraction. |
+| Public entry points | Train, resume, evaluate and export through Studio. Read the resulting Gaussian properties, faces, depths and checkpoint tensors. Test the packaged commands in an environment without the author training modules. |
+
+Run the corresponding files under `tests/integration/` individually:
+`test_native_surface_numerics.py`, `test_native_edit_depth.py`,
+`test_native_joint_geometry.py` and `test_surface_release_entrypoints.py`.
+The author CUDA comparison is a separate optional test in
+`test_native_surface_reference_cuda.py`. Its compiled reference extensions
+are only needed for the comparison. Set `SPLATFORGE_REFERENCE_METHOD` to
+`2dgs`, `qgs`, `sof`, `gggs` or `gof` in the corresponding extension environment.
+MILo's focused mesh-stage test enters
+the 8,000-step boundary directly to exercise the next optimizer update.
+
+### First 0.0.1a4 preview measurements (before the source comparison)
+
+| Comparison | Result on the stated input |
+| --- | --- |
+| 2DGS, three projection cases | Maximum absolute alpha difference against the author CUDA renderer was 3.58e-7. |
+| QGS, tilted patch | For the selected scale component, Studio's derivative was −248.89, central differences through the author forward gave −249.25, and the author backward returned −130.17. On the optical axis Studio retains the linear intersection when the quadratic term vanishes. |
+| SOF and GGGS, one and two primitives | Valid depth masks matched on the 29 × 37 comparisons. Maximum depth errors across these two cases were 5.25e-4 and 4.05e-6 respectively. Studio differentiates SOF depth with respect to opacity. The author backward returned zero for that derivative in the tested case. |
+| PAGaS, one target view and 30 optimizer steps | Mean absolute camera-z difference was 9.58e-6 at scene depths near 2. The cosine of the two pixel-depth update vectors was 0.741. |
+| SoftGS, local nonrigid edit | With five controls moving a 16-Gaussian model, RMS center difference against the author result was 2.00e-5 in scene units. |
+| SuGaR and GSDF, three CUDA updates | SuGaR's maximum exported center error against barycentric placement on the moved mesh was 1.79e-7. For GSDF, a 31³ grid queried after two joint updates produced 8,244 triangles, with maximum absolute SDF at exported vertices of 2.78e-4 scene radii. These are internal geometry checks. |
+
+### Revised 0.0.1a4 candidate
+
+| Method | Observations on the stated inputs |
+| --- | --- |
+| QGS | Nine paired CUDA cases cover a central ray, a saddle, clips, 12 overlapping patches and saturated opacity. RGB, depth, normals, distortion, selected median, footprint and gradients were checked. The scale backward follows the published kernel. A two-view training update also exercises the patch loss. |
+| 2DGS | Paired CUDA checks cover one and two tilted disks, the minimum footprint, far geometry, saturation and 12 layers. They exercise the reported depth, normal, distortion and projected-center gradients. The bounded Open3D exporter reconstructs a plane even when its accumulated alpha is low. |
+| SOF and GGGS | Independent CUDA comparisons cover depth and opacity gradients, 3D-filtered opacity and export field samples. GGGS also compares continuous ray queries and the 7 × 7 half-pixel PatchMatch window. The independent exporters use 9 sites per SOF Gaussian and 15 per GGGS Gaussian. |
+| PAGaS | On the same target and two context views, the 30-update depth-vector cosine increased from 0.740869 to 0.999932. Mean absolute camera-z difference was 1.43e-6. |
+| SoftGS | For five controls and 16 Gaussians, the RMS difference in edited centers was 1.09e-8 scene units. The maximum covariance difference was 2.30e-10. |
+| SuGaR | Tests check actual vertex Adam step sizes through the decay schedule and the 20:1 DC-to-higher-order SH learning-rate ratio, including migration of the older packed SH optimizer state. |
+| GSDF | Two viewpoints with identical input weights gave matching centers, color, opacity, scales and orientations for the anchor decoder. The largest gradient difference across eight parameter groups was 8.9e-16. The hash grid has analytical interpolation tests. |
+| GOF | Direct CUDA comparisons cover the normalized NDC distortion value, its distinct backward rule and the full-image depth-normal term. A training fixture crosses iteration 15,000 and restores the filtered scene. |
+| MILo | Two-view fusion at 263 query points matched the author CUDA-device depth-fusion routine on every observation count. The maximum TSDF error was 2.15e-6 and all binary mesh-occupancy labels agreed. The mesh-stage test performs an Adam update, restores the checkpoint and exports a PLY. |
+
+For GOF, Qhull and CGAL returned the same 195 tetrahedra on a 47-pivot
+input. On a 14-pivot input with cospherical points they returned 40 and 35
+tetrahedra respectively. The two meshes shared all 13 surface vertices and
+12 of 20 triangles. The largest sampled point-to-opposite-mesh distance was
+0.0272 for a mesh with a bounding-box diagonal of 1.392. This measures the
+effect of the triangulation choice on that input. The Studio wheel uses SciPy.
+
+The CUDA measurements above predate the following CPU release checks and
+the related changes to the affected renderers. CPU cases cover thin tilted
+Gaussians in GOF and GGGS, GSDF zero crossings on a grid layer, and MILo
+tetrahedra that share a zero-valued
+vertex. SuGaR's normal penalty is checked on flipped faces and shared edges.
+For a 10000:1 GOF splat aligned with a pixel diagonal, one quaternion
+gradient component was −0.0379598, against −0.03795977 by central
+differences on the same input. GOF evaluates local rotation and dot products
+in double precision for very thin FP32 splats.
+The PAGaS export check compares depth dimensions with the source image when
+available. SoftGS checks the layout of its stored operator before reuse or
+export, and exercises chart orientation and Gaussian transport during editing.
+
 ## Evidence boundary
 
-Synthetic forward/gradient tests, short training, exact checkpoint resume,
-mesh export, and viewer checks exercise the implementation. They do not
-establish author-code agreement, complete paper reproduction, real-scene
-quality, or GPU performance. This preview does not distribute private scans,
-experiment checkpoints, prior weights, or local server controllers.
+The paired measurements apply to the listed inputs, outputs and gradients.
+Short training, checkpoint resume, mesh export and installed-package checks
+also cover the public interfaces. Full-scene mesh quality and training
+speed remain unmeasured for this candidate.

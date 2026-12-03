@@ -109,9 +109,12 @@ def boundary_loops(mesh):
         raise GeometryError("boundary is not a union of oriented cycles")
     loops = []
     while nxt:
-        first = next(iter(nxt)); loop = [first]; current = nxt.pop(first)
+        first = next(iter(nxt))
+        loop = [first]
+        current = nxt.pop(first)
         while current != first:
-            loop.append(current); current = nxt.pop(current)
+            loop.append(current)
+            current = nxt.pop(current)
         if len(loop) < 3:
             raise GeometryError("boundary cycle has fewer than three vertices")
         loops.append(np.asarray(loop, np.int64))
@@ -133,7 +136,8 @@ def split_vertex_fans(mesh):
     unique, inverse = np.unique(keys, axis=0, return_inverse=True)
     original, first = np.unique(unique[:, 0], return_index=True)
     remap = np.empty(len(unique), np.int64)
-    is_first = np.zeros(len(unique), bool); is_first[first] = True
+    is_first = np.zeros(len(unique), bool)
+    is_first[first] = True
     remap[first] = original
     extras = unique[~is_first, 0]
     remap[~is_first] = np.arange(len(mesh.vertices), len(mesh.vertices) + len(extras))
@@ -150,7 +154,9 @@ def clean_faces(mesh, *, degenerates=True, duplicates=True):
         keep[_native().degenerate_faces(mesh.vertices, mesh.faces)] = False
     if duplicates:
         _, first = np.unique(np.sort(mesh.faces, axis=1), axis=0, return_index=True)
-        unique = np.zeros(len(keep), bool); unique[first] = True; keep &= unique
+        unique = np.zeros(len(keep), bool)
+        unique[first] = True
+        keep &= unique
     return _mesh(mesh.vertices, mesh.faces[keep]), np.flatnonzero(~keep)
 
 
@@ -161,7 +167,8 @@ def self_intersections(mesh, *, max_pairs=0, backend='cpu'):
     if backend == 'cuda_filtered_exact':
         from .cuda_ops import self_intersections_cuda
         return self_intersections_cuda(mesh, max_pairs=int(max_pairs))
-    if backend != 'cpu': raise ValueError('unknown intersection backend')
+    if backend != 'cpu':
+        raise ValueError('unknown intersection backend')
     _count_operation('self_intersections_cpu')
     return _native().intersections(mesh.vertices, mesh.faces, int(max_pairs))
 
@@ -225,20 +232,28 @@ def orient(mesh, *, outward=True):
     if np.any(counts > 2):
         raise GeometryError("cannot orient nonmanifold edges")
     from scipy.sparse import coo_matrix
-    rows = np.r_[pairs[:, 0], pairs[:, 1]]; cols = np.r_[pairs[:, 1], pairs[:, 0]]
+    rows = np.r_[pairs[:, 0], pairs[:, 1]]
+    cols = np.r_[pairs[:, 1], pairs[:, 0]]
     relation = np.r_[~opposite, ~opposite].astype(np.int8) + 1
     graph = coo_matrix((relation, (rows, cols)), shape=(len(mesh.faces),) * 2).tocsr()
     flip = np.full(len(mesh.faces), -1, np.int8)
     for seed in range(len(flip)):
-        if flip[seed] >= 0: continue
-        flip[seed] = 0; queue = deque([seed])
+        if flip[seed] >= 0:
+            continue
+        flip[seed] = 0
+        queue = deque([seed])
         while queue:
             i = queue.popleft()
             for p in range(graph.indptr[i], graph.indptr[i + 1]):
-                j = graph.indices[p]; value = flip[i] ^ (graph.data[p] - 1)
-                if flip[j] < 0: flip[j] = value; queue.append(j)
-                elif flip[j] != value: raise GeometryError("nonorientable component")
-    f = mesh.faces.copy(); f[flip == 1] = f[flip == 1, ::-1]
+                j = graph.indices[p]
+                value = flip[i] ^ (graph.data[p] - 1)
+                if flip[j] < 0:
+                    flip[j] = value
+                    queue.append(j)
+                elif flip[j] != value:
+                    raise GeometryError("nonorientable component")
+    f = mesh.faces.copy()
+    f[flip == 1] = f[flip == 1, ::-1]
     candidate = _mesh(mesh.vertices, f)
     if outward:
         n, labels = _components(candidate)
@@ -247,10 +262,13 @@ def orient(mesh, *, outward=True):
             raise GeometryError("outward orientation requires closed components")
         tri = candidate.vertices[candidate.faces]
         for i in range(n):
-            selected = labels == i; p = tri[selected] - tri[selected][0, 0]
+            selected = labels == i
+            p = tri[selected] - tri[selected][0, 0]
             volume = np.einsum("ij,ij->i", p[:, 0], np.cross(p[:, 1], p[:, 2])).sum() / 6
-            if volume == 0: raise GeometryError("zero-volume closed component")
-            if volume < 0: f[selected] = f[selected, ::-1]
+            if volume == 0:
+                raise GeometryError("zero-volume closed component")
+            if volume < 0:
+                f[selected] = f[selected, ::-1]
         candidate = _mesh(mesh.vertices, f)
     return candidate
 
@@ -267,13 +285,15 @@ def _plane(normal, offset):
 
 def _basis(normal):
     axis = np.eye(3)[np.argmin(np.abs(normal))]
-    u = np.cross(axis, normal); u /= np.linalg.norm(u)
+    u = np.cross(axis, normal)
+    u /= np.linalg.norm(u)
     return np.column_stack((u, np.cross(normal, u)))
 
 
 def _in_polygon(point, polygon):
     x, y = point
-    a = polygon; b = np.roll(polygon, -1, axis=0)
+    a = polygon
+    b = np.roll(polygon, -1, axis=0)
     mask = (a[:, 1] > y) != (b[:, 1] > y)
     crossings = a[mask, 0] + (y - a[mask, 1]) * (b[mask, 0] - a[mask, 0]) / (b[mask, 1] - a[mask, 1])
     return bool(np.count_nonzero(crossings > x) % 2)
@@ -296,18 +316,25 @@ def _triangulate_rings(vertices, rings, normal):
     # by splitting cap edges; otherwise the side wall would contain T-junctions.
     used = set(indices.ravel().tolist())
     for p in range(len(points)):
-        if p in used: continue
+        if p in used:
+            continue
         found = False
         for i, triangle in enumerate(triangles):
             for j in range(3):
                 a, b, c = triangle[j], triangle[(j + 1) % 3], triangle[(j + 2) % 3]
-                edge = points[b] - points[a]; length2 = np.dot(edge, edge)
-                if length2 == 0: continue
+                edge = points[b] - points[a]
+                length2 = np.dot(edge, edge)
+                if length2 == 0:
+                    continue
                 t = np.dot(points[p] - points[a], edge) / length2
                 sign = _native().projected_signs(local_vertices, np.array([[a, b, p]], np.int64), axis)[0]
                 if 0 < t < 1 and sign == 0:
-                    triangles[i] = [a, p, c]; triangles.append([p, b, c]); found = True; break
-            if found: break
+                    triangles[i] = [a, p, c]
+                    triangles.append([p, b, c])
+                    found = True
+                    break
+            if found:
+                break
         if not found:
             raise GeometryError("triangulator omitted a boundary vertex that cannot be restored")
     f = ids[np.asarray(triangles, np.int64).reshape(-1, 3)]
@@ -334,22 +361,29 @@ def cap_boundaries(mesh, normal, offset, *, plane_tolerance=None):
     if not np.isfinite(tolerance) or tolerance < 0:
         raise ValueError("plane_tolerance must be finite and nonnegative")
     loops = [r for r in boundary_loops(mesh) if np.all(np.abs(mesh.vertices[r] @ n - offset) <= tolerance)]
-    if not loops: return mesh
-    basis = _basis(n); origin = mesh.vertices[loops[0][0]]
+    if not loops:
+        return mesh
+    basis = _basis(n)
+    origin = mesh.vertices[loops[0][0]]
     projected = [(mesh.vertices[r] - origin) @ basis for r in loops]
     areas = [abs(np.sum(p[:, 0] * np.roll(p[:, 1], -1) - p[:, 1] * np.roll(p[:, 0], -1))) for p in projected]
     parent = np.full(len(loops), -1, np.int64)
     for i, polygon in enumerate(projected):
         containing = [j for j, other in enumerate(projected) if areas[j] > areas[i] and _in_polygon(polygon[0], other)]
-        if containing: parent[i] = min(containing, key=lambda j: areas[j])
+        if containing:
+            parent[i] = min(containing, key=lambda j: areas[j])
     depths = []
     for i in range(len(loops)):
-        depth = 0; p = parent[i]
-        while p >= 0: depth += 1; p = parent[p]
+        depth = 0
+        p = parent[i]
+        while p >= 0:
+            depth += 1
+            p = parent[p]
         depths.append(depth)
     patches = []
     for i, depth in enumerate(depths):
-        if depth % 2: continue
+        if depth % 2:
+            continue
         rings = [loops[i]] + [loops[j] for j in range(len(loops)) if parent[j] == i]
         patches.append(_triangulate_rings(mesh.vertices, rings, -n))
     result = _mesh(mesh.vertices, np.concatenate([mesh.faces, *patches]))
@@ -368,11 +402,15 @@ def clip_plane(mesh, normal=(0., 0., 1.), offset=0., *, cap=True):
     keep = positive.all(axis=1)
     cross_faces = f[positive.any(axis=1) & ~keep]
     triangles = f[keep].tolist()
-    additions = []; cuts = {}; axis = int(np.argmax(np.abs(n)))
+    additions = []
+    cuts = {}
+    axis = int(np.argmax(np.abs(n)))
 
     def cut(a, b):
-        if distance[a] == 0: return int(a)
-        if distance[b] == 0: return int(b)
+        if distance[a] == 0:
+            return int(a)
+        if distance[b] == 0:
+            return int(b)
         key = (min(int(a), int(b)), max(int(a), int(b)))
         if key not in cuts:
             a, b = key
@@ -380,17 +418,21 @@ def clip_plane(mesh, normal=(0., 0., 1.), offset=0., *, cap=True):
             p = v[a] + t * (v[b] - v[a])
             other = [k for k in range(3) if k != axis]
             p[axis] = (offset - np.dot(p[other], n[other])) / n[axis]
-            cuts[key] = len(v) + len(additions); additions.append(p)
+            cuts[key] = len(v) + len(additions)
+            additions.append(p)
         return cuts[key]
 
     for face in cross_faces:
         polygon = []
         for j in range(3):
             a, b = face[j], face[(j + 1) % 3]
-            if distance[a] >= 0: polygon.append(int(a))
-            if (distance[a] < 0 < distance[b]) or (distance[b] < 0 < distance[a]): polygon.append(cut(a, b))
+            if distance[a] >= 0:
+                polygon.append(int(a))
+            if (distance[a] < 0 < distance[b]) or (distance[b] < 0 < distance[a]):
+                polygon.append(cut(a, b))
         if len(polygon) >= 3:
-            for j in range(1, len(polygon) - 1): triangles.append([polygon[0], polygon[j], polygon[j + 1]])
+            for j in range(1, len(polygon) - 1):
+                triangles.append([polygon[0], polygon[j], polygon[j + 1]])
     vertices = np.concatenate((v, np.asarray(additions).reshape(-1, 3))) if additions else v
     clipped = _mesh(vertices, triangles)
     return cap_boundaries(clipped, n, offset) if cap and len(clipped.faces) else clipped
@@ -408,11 +450,13 @@ def fill_holes(mesh, *, max_edges=None, check=True, method='projected', intersec
         raise ValueError("hole method must be projected or minimal_area")
     if method == 'minimal_area' and max_edges is None:
         raise ValueError("minimal_area requires an explicit max_edges bound")
-    loops = boundary_loops(mesh); patches = []
+    loops = boundary_loops(mesh)
+    patches = []
     forbidden = np.empty((0, 2), np.int64)
     if method == 'minimal_area' and loops:
         loop_id = np.full(len(mesh.vertices), -1, np.int64)
-        for i, loop in enumerate(loops): loop_id[loop] = i
+        for i, loop in enumerate(loops):
+            loop_id[loop] = i
         edges = _edges(mesh)[0]
         same = (loop_id[edges[:, 0]] >= 0) & (loop_id[edges[:, 0]] == loop_id[edges[:, 1]])
         forbidden = np.ascontiguousarray(np.unique(np.sort(edges[same], axis=1), axis=0))
@@ -427,11 +471,13 @@ def fill_holes(mesh, *, max_edges=None, check=True, method='projected', intersec
             except RuntimeError as exc:
                 raise GeometryError(str(exc)) from exc
             continue
-        points = mesh.vertices[loop]; centered = points - points.mean(axis=0)
+        points = mesh.vertices[loop]
+        centered = points - points.mean(axis=0)
         _, _, basis = np.linalg.svd(centered, full_matrices=False)
         n = basis[-1]
         direction = np.sum(np.cross(centered, np.roll(centered, -1, axis=0)), axis=0)
-        if np.dot(n, direction) > 0: n = -n
+        if np.dot(n, direction) > 0:
+            n = -n
         patches.append(_triangulate_rings(mesh.vertices, [loop], n))
     if not patches:
         candidate = mesh
@@ -440,7 +486,8 @@ def fill_holes(mesh, *, max_edges=None, check=True, method='projected', intersec
     candidate = orient(candidate)
     if check:
         report = audit(candidate, intersection_backend=intersection_backend)
-        if not report["passed"]: raise GeometryError(f"hole patches failed validation: {report}")
+        if not report["passed"]:
+            raise GeometryError(f"hole patches failed validation: {report}")
     return candidate
 
 
@@ -454,25 +501,31 @@ def smooth_region(mesh, movable, *, max_displacement, max_backtracks=12):
     if not np.isfinite(max_displacement) or max_displacement < 0 or max_backtracks < 0:
         raise ValueError("invalid displacement/backtrack bound")
     baseline = audit(mesh)
-    if not baseline["passed"]: raise GeometryError("smoothing requires an accepted input mesh")
-    if not movable.any(): return mesh
+    if not baseline["passed"]:
+        raise GeometryError("smoothing requires an accepted input mesh")
+    if not movable.any():
+        return mesh
     f = mesh.faces
     edges = np.unique(np.sort(np.concatenate((f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]])), axis=1), axis=0)
-    rows = np.r_[edges[:, 0], edges[:, 1]]; cols = np.r_[edges[:, 1], edges[:, 0]]
+    rows = np.r_[edges[:, 0], edges[:, 1]]
+    cols = np.r_[edges[:, 1], edges[:, 0]]
     adjacency = coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(len(mesh.vertices),) * 2).tocsr()
     _, labels = connected_components(adjacency, directed=False)
     if not np.isin(np.unique(labels[movable]), np.unique(labels[~movable])).all():
         raise GeometryError("each movable component needs a fixed boundary anchor")
     laplacian = diags(np.asarray(adjacency.sum(axis=1)).ravel()) - adjacency
-    free = np.flatnonzero(movable); fixed = np.flatnonzero(~movable)
+    free = np.flatnonzero(movable)
+    fixed = np.flatnonzero(~movable)
     solved = spsolve(laplacian[free][:, free].tocsc(), -(laplacian[free][:, fixed] @ mesh.vertices[fixed]))
     delta = solved - mesh.vertices[free]
     lengths = np.linalg.norm(delta, axis=1)
     delta *= np.minimum(1, max_displacement / np.maximum(lengths, np.finfo(float).tiny))[:, None]
     for step in range(max_backtracks + 1):
-        v = mesh.vertices.copy(); v[free] += delta * 2. ** -step
+        v = mesh.vertices.copy()
+        v[free] += delta * 2. ** -step
         candidate = _mesh(v, mesh.faces)
-        if audit(candidate)["passed"]: return candidate
+        if audit(candidate)["passed"]:
+            return candidate
     raise GeometryError("no valid smoothing step within the bounded backtracking budget")
 
 
@@ -481,12 +534,14 @@ def repair_self_intersections(mesh, *, max_iterations=3, expand_rings=0, max_rem
     _count_operation('local_patch_prefix')
     if max_iterations < 1 or expand_rings < 0 or max_removed_faces < 1:
         raise ValueError("invalid repair budget")
-    current = mesh; removed_total = 0
+    current = mesh
+    removed_total = 0
     for _ in range(max_iterations):
         collision = self_intersections(current, backend=intersection_backend)
         if not len(collision["pairs"]):
             candidate = fill_holes(current, method=hole_method, max_edges=max_hole_edges, intersection_backend=intersection_backend)
-            if audit(candidate, intersection_backend=intersection_backend)["passed"]: return candidate
+            if audit(candidate, intersection_backend=intersection_backend)["passed"]:
+                return candidate
         bad = np.zeros(len(current.faces), bool)
         bad[collision["pairs"].ravel()] = True
         pairs = _edges(current)[4]
@@ -495,12 +550,15 @@ def repair_self_intersections(mesh, *, max_iterations=3, expand_rings=0, max_rem
         removed_total += int(bad.sum())
         if removed_total > max_removed_faces:
             raise GeometryError(f"local repair needs {removed_total} removed faces, exceeds total budget")
-        if bad.all(): raise GeometryError("repair would delete the whole surface")
+        if bad.all():
+            raise GeometryError("repair would delete the whole surface")
         candidate = split_vertex_fans(_mesh(current.vertices, current.faces[~bad]))
-        if keep_largest: candidate = largest_component(candidate)
+        if keep_largest:
+            candidate = largest_component(candidate)
         current = fill_holes(candidate, check=False, method=hole_method, max_edges=max_hole_edges)
         report = audit(current, intersection_backend=intersection_backend)
-        if report["passed"]: return current
+        if report["passed"]:
+            return current
     report = audit(current, intersection_backend=intersection_backend)
     raise GeometryError(f"local cut-and-patch repair did not converge: {report}", candidate=current, report=report)
 
@@ -516,7 +574,9 @@ def repair_contact_stars(mesh, *, max_iterations=3, expand_rings=1, max_removed_
     _count_operation('contact_star_repair')
     if max_iterations < 1 or expand_rings < 0 or max_removed_faces < 1:
         raise ValueError('invalid contact repair budget')
-    current = mesh; removed_total = 0; report = None
+    current = mesh
+    removed_total = 0
+    report = None
     for _ in range(max_iterations):
         vertices, inverse = np.unique(current.vertices, axis=0, return_inverse=True)
         welded = _mesh(vertices, inverse[current.faces])
@@ -565,14 +625,18 @@ def refine_face_count(mesh, target):
     if not isinstance(target, (int, np.integer)) or target < len(mesh.faces) or (target - len(mesh.faces)) % 2:
         raise ValueError("target must be >= current faces with an even difference")
     v, f = mesh.vertices.copy(), mesh.faces.copy()
-    if not len(f) and target: raise ValueError("cannot refine an empty mesh")
+    if not len(f) and target:
+        raise ValueError("cannot refine an empty mesh")
     while len(f) < target:
         count = min((target - len(f)) // 2, len(f))
         tri = v[f]
         area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
         selected = np.argpartition(area, len(area) - count)[-count:]
-        chosen = f[selected]; ids = np.arange(len(v), len(v) + count)
+        chosen = f[selected]
+        ids = np.arange(len(v), len(v) + count)
         new = np.concatenate([np.column_stack((chosen[:, j], chosen[:, (j + 1) % 3], ids)) for j in range(3)])
-        keep = np.ones(len(f), bool); keep[selected] = False
-        v = np.concatenate((v, tri[selected].mean(axis=1))); f = np.concatenate((f[keep], new))
+        keep = np.ones(len(f), bool)
+        keep[selected] = False
+        v = np.concatenate((v, tri[selected].mean(axis=1)))
+        f = np.concatenate((f[keep], new))
     return _mesh(v, f)

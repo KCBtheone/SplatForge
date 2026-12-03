@@ -2,27 +2,60 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 
 from .losses import masked_mean
 
 
-def sample_image(image, pixels):
+def sample_image(image, pixels, *, padding="zeros"):
     h, w = image.shape[:2]
     grid = torch.stack((2 * pixels[..., 0] / w - 1, 2 * pixels[..., 1] / h - 1), -1)
     values = F.grid_sample(
         image.permute(2, 0, 1)[None],
         grid.reshape(1, -1, 1, 2),
         mode="bilinear",
-        padding_mode="zeros",
+        padding_mode=padding,
         align_corners=False,
     )
     return values[0, :, :, 0].T.reshape(*pixels.shape[:-1], image.shape[-1])
 
 
+def surface_neighbors(data, index):
+    # QGS and GGGS use the same angle, baseline and nearest-eight limits.
+    # Extrinsics stay fixed for the lifetime of a Studio dataset.
+    if not hasattr(data, "_surface_neighbors"):
+        data._surface_neighbors = {}
+    if index not in data._surface_neighbors:
+        indices = data.train_indices
+        views = torch.stack([data.frames[i].camera.world_to_camera for i in indices])
+        rotations = views[:, :3, :3]
+        centers = -(rotations.transpose(1, 2) @ views[:, :3, 3:4]).squeeze(-1)
+        forward = F.normalize(rotations[:, 2], dim=-1)
+        source = indices.index(index)
+        distance = (centers - centers[source]).norm(dim=-1)
+        cosine = forward @ forward[source]
+        eligible = (distance > 0.01) & (distance < 1.5) & (cosine > math.cos(math.pi / 6))
+        rows = eligible.nonzero().flatten().tolist()
+        rows.sort(key=lambda i: (float(distance[i]), -float(cosine[i])))
+        data._surface_neighbors[index] = [indices[i] for i in rows[:8]]
+    return data._surface_neighbors[index]
+
+
 def multiview_losses(pipeline, sample, output, step):
     config = pipeline.config.loss
+    method = getattr(pipeline.config, "method", None)
+    author = getattr(getattr(pipeline.config, "render", None), "behavior", "preview") == "author"
+    if method == "qgs" and author:
+        from .qgs_multiview import qgs_multiview_losses
+
+        return qgs_multiview_losses(pipeline, sample, output, step)
+    if method == "gggs" and author:
+        from .gggs_multiview import gggs_multiview_losses
+
+        return gggs_multiview_losses(pipeline, sample, output, step)
     if (
         config.multiview <= 0
         or step < config.geometric_start

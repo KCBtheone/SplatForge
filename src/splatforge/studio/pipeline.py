@@ -20,6 +20,7 @@ from .renderers import (
 
 
 class GaussianPipeline:
+    model_type = GaussianScene
     densifier_type = GaussianDensifier
 
     def __init__(self, config, method):
@@ -44,7 +45,7 @@ class GaussianPipeline:
         points, colors = self.data.initialization(
             config.train.device, config.train.seed
         )
-        self.model = GaussianScene(points, colors, config.model, len(self.data.frames))
+        self.model = self.make_model(points, colors)
         self.scene_scale = (
             torch.linalg.vector_norm(points.amax(0) - points.amin(0))
             .detach()
@@ -67,6 +68,9 @@ class GaussianPipeline:
                 config.model, "opacity_reset_max", 0.01 if method.name == "radegs" else 0.1
             ),
         )
+
+    def make_model(self, points, colors):
+        return self.model_type(points, colors, self.config.model, len(self.data.frames))
 
     def parameters(self):
         return self.model.parameters()

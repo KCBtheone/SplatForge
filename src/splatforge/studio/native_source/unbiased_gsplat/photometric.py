@@ -1,4 +1,7 @@
-"""Gaussian-window SSIM for a standalone trainer. SPDX-License-Identifier: Apache-2.0"""
+"""Gaussian-window SSIM for a standalone trainer.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+"""
 import torch
 import torch.nn.functional as F
 
@@ -25,7 +28,8 @@ def structural_similarity_target_statistics(b):
         raise ValueError('Cached SSIM target must not require gradients')
     b = b.permute(2, 0, 1)[None]
     coordinate = torch.arange(11, device=b.device, dtype=b.dtype)-5
-    weights = torch.exp(-coordinate.square()/(2*1.5**2));weights = weights/weights.sum()
+    weights = torch.exp(-coordinate.square()/(2*1.5**2))
+    weights = weights/weights.sum()
     kernel = (weights[:, None]*weights[None, :]).expand(3, 1, 11, 11).contiguous()
     mean = F.conv2d(b, kernel, padding=5, groups=3)
     variance = F.conv2d(b*b, kernel, padding=5, groups=3)-mean*mean
@@ -35,7 +39,8 @@ def structural_similarity_target_statistics(b):
 def structural_similarity(a, b, target_mean=None, target_variance=None, *, separable=False):
     a, b = a.permute(2, 0, 1)[None], b.permute(2, 0, 1)[None]
     coordinate = torch.arange(11, device=a.device, dtype=a.dtype)-5
-    weights = torch.exp(-coordinate.square()/(2*1.5**2));weights = weights/weights.sum()
+    weights = torch.exp(-coordinate.square()/(2*1.5**2))
+    weights = weights/weights.sum()
     if separable:
         horizontal = weights.reshape(1, 1, 1, 11).expand(3, 1, 1, 11).contiguous()
         vertical = weights.reshape(1, 1, 11, 1).expand(3, 1, 11, 1).contiguous()

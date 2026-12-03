@@ -15,7 +15,8 @@ def simplify(mesh, target_faces, *, locked=None, max_quadric_error=float('inf'),
         raise ValueError('target_faces must be a positive integer <= current faces')
     if not max_quadric_error >= 0:
         raise ValueError('max_quadric_error must be nonnegative')
-    if locked is None: locked=np.zeros(len(mesh.vertices),bool)
+    if locked is None:
+        locked=np.zeros(len(mesh.vertices),bool)
     if not isinstance(locked,np.ndarray) or locked.dtype!=bool or locked.shape!=(len(mesh.vertices),) or not locked.flags.c_contiguous:
         raise TypeError('locked must be a contiguous NumPy bool vertex mask')
     if not audit(mesh,intersection_backend=intersection_backend)['passed']:

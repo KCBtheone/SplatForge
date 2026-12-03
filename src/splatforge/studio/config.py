@@ -152,8 +152,8 @@ class StudioConfig:
             raise ValueError("Normalized normal numerator is RaDe-only")
         if self.model.paper_decoupled_appearance and (self.method != "radegs" or self.model.appearance):
             raise ValueError("Paper decoupled appearance is RaDe-only and excludes the legacy affine path")
-        if self.model.paper_sh_lr_split and self.method not in ("radegs", "vcrgaus"):
-            raise ValueError("Split SH learning rates are supported by RaDe-GS and VCR-GauS")
+        if self.model.paper_sh_lr_split and self.method not in ("radegs", "vcrgaus", "qgs", "2dgs", "sof", "gggs", "gof"):
+            raise ValueError("This method does not support split SH learning rates")
         for name, value in (
             ("data.downscale", self.data.downscale),
             ("train.steps", self.train.steps),
@@ -177,8 +177,9 @@ class StudioConfig:
             raise ValueError("log_every and densify.interval must be positive")
         if self.densify.start < 0 or self.densify.stop < self.densify.start:
             raise ValueError("densification start/stop are invalid")
-        if self.densify.gradient_space not in ("ndc", "pixel"):
-            raise ValueError("densification gradient_space must be ndc or pixel")
+        native_proxy = self.method == "qgs" and getattr(self.render, "behavior", None) == "author"
+        if self.densify.gradient_space not in ("ndc", "pixel") and not (native_proxy and self.densify.gradient_space == "renderer"):
+            raise ValueError("densification gradient_space must be ndc, pixel, or renderer for QGS")
         if self.train.spatial_lr_scale not in ("camera-radius", "unit"):
             raise ValueError("spatial_lr_scale must be camera-radius or unit")
         grow, prune = self.densify.grow_scale_fraction, self.densify.prune_scale_fraction
@@ -200,10 +201,10 @@ class StudioConfig:
             raise ValueError("ambiguity quantiles must be in [0,1)")
         if not 0 < self.render.near < self.render.far:
             raise ValueError("render near/far bounds invalid")
-        if (
-            self.loss.trunc_sigma <= 0
-            or self.export.truncation <= 0
-            or self.export.voxel_size <= 0
+        auto_mesh = self.method == "2dgs" and self.export.tsdf_backend == "open3d-surface"
+        if self.loss.trunc_sigma <= 0 or any(
+            value <= 0 and not (auto_mesh and value == -1)
+            for value in (self.export.truncation, self.export.voxel_size)
         ):
             raise ValueError("truncation and voxel sizes must be positive")
         if self.data.prior_kind not in ("metric", "mono"):
@@ -248,16 +249,65 @@ def update_dataclass(target, values: dict[str, Any]):
     return target
 
 
+def restore_surface_loss_settings(record):
+    """Restore the weights and shared start from a saved first-preview run."""
+    if not {"method", "data", "train", "render", "model", "loss", "densify", "export"} <= record.keys():
+        return
+    if record["method"] == "gsdf" and isinstance(record["render"], dict) and record["render"].get("backend") == "torch":
+        from .methods.joint_recipes import restore_gsdf_architecture
+        restore_gsdf_architecture(record["model"])
+    if not isinstance(record["render"], dict) or record["render"].get("backend") != "surface-rays":
+        return
+    record["render"].setdefault("filter_3d", False)
+    if "behavior" not in record["render"]:
+        record["render"]["behavior"] = "preview"
+        record["model"].setdefault("paper_sh_lr_split", False)
+    loss = record["loss"]
+    if not isinstance(loss, dict) or "geometric_start" not in loss or "normal_start" in loss:
+        return
+    loss["normal_start"] = None
+    if record["method"] == "sof":
+        loss.setdefault("smoothness", loss.get("normal", 0.05))
+        loss["normal"] = 0.0
+        loss.setdefault("solid_extent", 0.0)
+        loss.setdefault("solid_opacity", 0.0)
+    else:
+        from .methods.surface_splats import SurfaceLossConfig
+
+        defaults = SurfaceLossConfig()
+        for key in ("smoothness", "solid_extent", "solid_opacity"):
+            loss.setdefault(key, getattr(defaults, key))
+
+
 def load_config(
     path: str | Path | None = None, *, method: str | None = None, overrides=()
 ):
-    from .methods import methods
+    from .methods import recipe_for
 
     content = yaml.safe_load(Path(path).read_text(encoding="utf-8")) if path else {}
     if not isinstance(content or {}, dict):
         raise ValueError("configuration must be a mapping")
+    if content:
+        restore_surface_loss_settings(content)
     name = method or (content or {}).get("method", "radegs")
-    config = methods.get(name).default_config()
+    render = (content or {}).get("render", {})
+    if not isinstance(render, dict):
+        raise ValueError("render must be a mapping")
+    backend = render.get("backend")
+    behavior = render.get("behavior")
+    overrides = tuple(overrides)
+    for override in overrides:
+        key, separator, raw = override.partition("=")
+        if key == "render.backend" and separator:
+            backend = yaml.safe_load(raw)
+        if key == "render.behavior" and separator:
+            behavior = yaml.safe_load(raw)
+    recipe = recipe_for(name, backend)
+    from .methods.surface_splats import SurfaceSplat
+    if behavior is not None and issubclass(recipe, SurfaceSplat):
+        config = recipe.default_config(behavior=behavior)
+    else:
+        config = recipe.default_config()
     update_dataclass(config, content or {})
     if method:
         config.method = method

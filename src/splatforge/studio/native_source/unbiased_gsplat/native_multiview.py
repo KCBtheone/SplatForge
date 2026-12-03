@@ -1,6 +1,6 @@
 """Independent multi-view supervision of each native surface, without mixing.
 
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 This is an engineering extension of our paper-derived multi-view operator,
 not a claim about the Unbiased authors' training implementation.
 """
