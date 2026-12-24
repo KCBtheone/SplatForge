@@ -4,7 +4,7 @@ SplatForge provides geometry, rendering, and optimization operators for
 Gaussian Splatting. Studio uses them in a shared workflow for training,
 evaluation, and surface extraction.
 
-[Download SplatForge v0.1.1](https://github.com/KCBtheone/SplatForge/releases/tag/v0.1.1).
+[Download SplatForge v0.1.2](https://github.com/KCBtheone/SplatForge/releases/tag/v0.1.2).
 The release includes a Python wheel and source distribution. See the
 [Studio guide](docs/studio/PUBLIC_GUIDE.md) for method presets and inputs, and the
 [CUDA setup guide](docs/releases/pgsr-preview.md) for PGSR and Unbiased Surfel.
@@ -302,6 +302,7 @@ backends require their own numerical and performance validation.
 - [Studio architecture](docs/adr/0004-modular-surface-studio.md).
 - [Roadmap](docs/ROADMAP.md): feasibility work, the first operator library, and later expansion.
 - [Source and dependency notes](THIRD_PARTY.md).
+- [v0.1.2 release notes](docs/releases/0.1.2.md).
 - [v0.1.1 release notes](docs/releases/0.1.1.md).
 - [Preparing a public preview](docs/releases/README.md).
 - [Contributing](CONTRIBUTING.md).

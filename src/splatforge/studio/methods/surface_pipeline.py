@@ -55,6 +55,25 @@ class Quadrics(PreviewQuadrics):
         return self.signed_scales.abs()
 
 
+class StochasticGaussians(GaussianScene):
+    """Two per-view exposure parameters for the GGGS DTU recipe."""
+
+    def __init__(self, points, colors, config, n_views):
+        super().__init__(points, colors, config, n_views)
+        self.appearance = torch.nn.Parameter(points.new_zeros((n_views, 2)))
+
+    def compensate(self, image, view_index):
+        log_gain, offset = self.appearance[view_index].unbind()
+        return image * log_gain.exp() + offset
+
+    def parameter_groups(self, train_config):
+        groups = super().parameter_groups(train_config)
+        for group in groups:
+            if group["name"] == "sh_rest":
+                group["lr"] = .00011
+        return groups
+
+
 class SurfaceDensifier(GaussianDensifier):
     def split_children(self, model, split):
         parents = split.repeat(2)
@@ -80,6 +99,67 @@ class GaussianDisks(GaussianScene):
         return torch.nn.functional.pad(widths, (0, 1))
 
 
+@torch.no_grad()
+def _patch_edit(p, opt, step, out):
+    d = p.config.densify
+    if p.config.method in ("sof", "gggs"):
+        stochastic = p.config.method == "gggs"
+        if d.enabled and step < d.stop:
+            p.after_backward(out)
+            if step > d.start and step % d.interval == 0:
+                p.densifier.grow(p.model, opt, step)
+                p.refresh_filter()
+            white = tuple(p.config.render.background) == (1., 1., 1.)
+            if (white and step == d.start) or (d.reset_opacity_every and step % d.reset_opacity_every == 0):
+                if stochastic:
+                    from .stochastic_filter import reset_peak
+
+                    reset_peak(p.model, p.filter_sigma, opt, "gggs")
+                    p.model.params["opacity_logits"].grad = None
+                else:
+                    p.densifier.reset_opacity(p.model, opt, p.filter_sigma)
+        elif d.stop < step < 29900 and step % 100 == 0:
+            p.refresh_filter()
+        return
+    if not d.enabled or step >= d.stop:
+        return
+    p.after_backward(out)
+    if step > d.start and step % d.interval == 0:
+        p.densifier.after_step(step, p.model, opt)
+    white_start = tuple(p.config.render.background) == (1., 1., 1.) and step == d.start
+    if white_start or (d.reset_opacity_every > 0 and step % d.reset_opacity_every == 0):
+        opacity = p.model.params["opacity_logits"]
+        opacity.clamp_(max=math.log(.01 / .99))
+        opacity.grad = None
+        state = opt.state.get(opacity, {})
+        for key in ("exp_avg", "exp_avg_sq"):
+            if key in state:
+                state[key].zero_()
+
+
+def _patch_update(context):
+    """Replace the edited rows before Adam, so stale gradients never update children."""
+    from ..step import StepResult
+
+    p, opt, i = context.pipeline, context.optimizer, context.iteration
+    p.model.train()
+    opt.zero_grad(set_to_none=True)
+    p.update_learning_rates(i, opt)
+    loss, terms, out = p.training_loss(context.sample(), i)
+    if not torch.isfinite(loss):
+        raise FloatingPointError("non-finite surface loss")
+    loss.backward()
+    good = (context.check_gradients() if context.check_gradients else
+            torch.stack([a.grad.isfinite().all() for a in p.parameters() if a.grad is not None]).all())
+    if not good:
+        raise FloatingPointError("non-finite surface gradient")
+    context.begin_update()
+    _patch_edit(p, opt, i + 1, out)
+    if i + 1 < 30000:
+        opt.step()
+    return StepResult(loss.detach(), {name: value.detach() for name, value in terms.items()})
+
+
 class SurfacePipeline(GaussianPipeline):
     def __init__(self, config, method):
         if method.name == "qgs":
@@ -91,7 +171,19 @@ class SurfacePipeline(GaussianPipeline):
         elif method.name == "2dgs" and config.render.behavior == "author":
             self.model_type = GaussianDisks
             self.densifier_type = SurfaceDensifier
+        elif method.name == "sof" and config.author_recipe:
+            from ..gof_recipe import DTUDensifier
+
+            self.densifier_type = DTUDensifier
+        elif method.name == "gggs" and config.author_recipe:
+            from .stochastic_filter import StochasticDensifier
+
+            self.densifier_type = StochasticDensifier
+            self.model_type = StochasticGaussians
         super().__init__(config, method)
+        if method.name in ("2dgs", "qgs", "sof", "gggs") and config.author_recipe:
+            method.training_step = _patch_update
+            self.densifier.defer_opacity_reset = True
         self.filter_sigma = None
         stochastic_filter = method.name in ("gggs", "sof") and config.render.behavior == "author" and config.render.filter_3d
         if stochastic_filter or method.name == "gof":
@@ -169,7 +261,7 @@ class SurfacePipeline(GaussianPipeline):
     def _render(self, renderer, camera, **kwargs):
         view = self.gaussian_view()
         render_camera = camera
-        if self.method.name in ("2dgs", "gggs") and self.config.render.behavior == "author":
+        if (self.method.name in ("2dgs", "gggs") or (self.method.name == "sof" and self.config.author_recipe)) and self.config.render.behavior == "author":
             from ..vcr_renderer import centred_intrinsic
             render_camera = replace(camera, K=centred_intrinsic(camera).to(camera.K))
         return renderer(view, render_camera, **kwargs).bind_inputs(camera, view.means)

@@ -21,10 +21,10 @@ def test_explicit_finite_wrapper_preserves_views_and_flag(monkeypatch):
     assert finite_cuda.cuda_all_finite(iter((first, second))) is flag
 
 
-def test_finite_extension_requires_owned_cache(monkeypatch):
+def test_finite_extension_requires_explicit_cache_directory(monkeypatch):
     monkeypatch.setattr(finite_cuda, "_extension", None)
     monkeypatch.delenv("TORCH_EXTENSIONS_DIR", raising=False)
-    with pytest.raises(RuntimeError, match="task-owned"):
+    with pytest.raises(RuntimeError, match="Set TORCH_EXTENSIONS_DIR"):
         finite_cuda.cuda_all_finite([])
 
 

@@ -124,7 +124,7 @@ class GaussianPipeline:
         terms = self.method.losses(self, sample, output, step)
         terms.update(self.method.regularization(self, sample, output, step))
         terms.update(multiview_losses(self, sample, output, step))
-        if self.config.model.appearance:
+        if self.config.model.appearance and not (self.method.name == "gggs" and self.config.author_recipe):
             terms["appearance_regularization"] = (
                 1e-4 * self.model.appearance.square().mean()
             )

@@ -323,19 +323,11 @@ def validate_operator(path):
 
 def _sh_basis(directions, degree):
     import torch
-    from ...providers.torch.gaussian.reference import sh_color
+    from ...providers.torch.gaussian.reference import sh_basis
 
-    dirs = torch.as_tensor(directions.reshape(-1, 3), dtype=torch.float64)
-    total = (degree + 1) ** 2
-    columns = []
-    for i in range(0, total, 3):
-        block = dirs.new_zeros((total, 3))
-        for j in range(min(3, total - i)):
-            block[i + j, j] = 0.1
-        columns.append(
-            ((sh_color(block[None], dirs, degree=degree) - 0.5) * 10).numpy()
-        )
-    return np.concatenate(columns, -1)[:, :total].reshape(*directions.shape[:-1], total)
+    # Evaluate all orders together, preserving the batch and sample axes.
+    dirs = torch.as_tensor(directions, dtype=torch.float64)
+    return sh_basis(dirs, degree=degree).numpy()
 
 
 def edit(source, operator, target, output, *, device="cpu"):
@@ -432,8 +424,10 @@ def edit(source, operator, target, output, *, device="cpu"):
         )
         basis = np.linalg.pinv(_sh_basis(dirs, degree))
         color_frame = _color_rotation(jac, old_frame, logs)
-        for start in range(0, len(p), 128):
-            sl = slice(start, start + 128)
+        # Degree 3 needs 48 x 16 doubles per Gaussian for the sampled basis.
+        batch = 1024
+        for start in range(0, len(p), batch):
+            sl = slice(start, start + batch)
             rot = basis @ _sh_basis(dirs @ color_frame[sl], degree)
             coeff = _fields(rows[sl], names).reshape(-1, 3, count - 1)
             result = (coeff @ rot[:, 1:, 1:].transpose(0, 2, 1)).reshape(-1, len(names))

@@ -32,16 +32,26 @@ def _gaussian_ply(settings):
 
 
 def checkpoint_scene(root, settings):
-    ply = PlyData.read(str(_gaussian_ply(settings)))["vertex"].data
+    if settings.sugar_dtu:
+        # The bound refinement initializes both geometry and radiance from the
+        # colored surface. Only cameras are used from the vanilla run.
+        ply = PlyData.read(str(settings.surface), known_list_len={"face": {"vertex_indices": 3}})["vertex"].data
+        if not {"red", "green", "blue"}.issubset(ply.dtype.names):
+            raise ValueError("SuGaR DTU needs a colored triangle mesh")
+        colors = np.column_stack([ply[k] for k in ("red", "green", "blue")]) / 255.
+    else:
+        ply = PlyData.read(str(_gaussian_ply(settings)))["vertex"].data
+        colors = (
+            np.column_stack([ply[f"f_dc_{c}"] for c in range(3)]) * 0.28209479177387814
+            + 0.5
+        ).clip(0, 1)
     points = np.column_stack([ply[c] for c in "xyz"]).astype(np.float32)
-    colors = (
-        np.column_stack([ply[f"f_dc_{c}"] for c in range(3)]) * 0.28209479177387814
-        + 0.5
-    ).clip(0, 1)
     source = Path(settings.checkpoint)
     if source.is_file() and source.parent.parent.name == "point_cloud":
         source = source.parents[2]
     cameras = (source.parent if source.is_file() else source) / "cameras.json"
+    if settings.sugar_dtu and not cameras.is_file():
+        raise FileNotFoundError(f"SuGaR DTU needs the checkpoint camera file {cameras}")
     if not cameras.exists():
         from ..data import parse_colmap
 
@@ -161,7 +171,11 @@ class BoundGaussians(nn.Module):
         )
         self.register_buffer("thickness", size.new_full((len(size), 1), thickness))
         self.log_radii = nn.Parameter(size.log()[:, None].repeat(1, 2))
-        self.angle = nn.Parameter(torch.zeros_like(size))
+        if config.data.sugar_dtu:
+            direction = torch.stack((torch.ones_like(size), torch.zeros_like(size)), dim=-1)
+            self.angle = nn.Parameter(direction)
+        else:
+            self.angle = nn.Parameter(torch.zeros_like(size))
         self.opacity = nn.Parameter(
             torch.full_like(
                 size, math.log(config.model.opacity / (1 - config.model.opacity))
@@ -169,7 +183,8 @@ class BoundGaussians(nn.Module):
         )
         vertex_rgb = None
         if Path(config.data.surface).suffix.lower() == ".ply":
-            rows = PlyData.read(str(config.data.surface))["vertex"].data
+            kwargs = {"known_list_len": {"face": {"vertex_indices": 3}}} if config.data.sugar_dtu else {}
+            rows = PlyData.read(str(config.data.surface), **kwargs)["vertex"].data
             if {"red", "green", "blue"}.issubset(rows.dtype.names):
                 channels = []
                 for channel in ("red", "green", "blue"):
@@ -245,13 +260,19 @@ class BoundGaussians(nn.Module):
         normal = F.normalize(torch.linalg.cross(tangent, tri[:, 2] - tri[:, 0]), dim=-1)
         return tangent, normal
 
+    def axes(self):
+        t, n = [x.repeat_interleave(len(self.weights), 0) for x in self.frame()]
+        if self.angle.ndim == 2:
+            a, b = F.normalize(self.angle, dim=-1).unbind(-1)
+            t = -t
+        else:
+            a, b = self.angle.cos(), self.angle.sin()
+        t = a[:, None] * t + b[:, None] * torch.linalg.cross(n, t)
+        return torch.stack((t, torch.linalg.cross(n, t), n), -1)
+
     @property
     def quats(self):
-        t, n = [x.repeat_interleave(len(self.weights), 0) for x in self.frame()]
-        t = self.angle.cos()[:, None] * t + self.angle.sin()[
-            :, None
-        ] * torch.linalg.cross(n, t)
-        return matrix_quaternions(torch.stack((t, torch.linalg.cross(n, t), n), -1))
+        return matrix_quaternions(self.axes())
 
     @property
     def scales(self):
@@ -303,6 +324,11 @@ class BoundGaussians(nn.Module):
 
 
 class BoundPipeline(GaussianPipeline):
+    def _render(self, renderer, camera, **kwargs):
+        if self.config.render.backend == "bound-ewa":
+            return renderer(self.model, camera, **kwargs)
+        return super()._render(renderer, camera, **kwargs)
+
     def _split_checkpoint_sh(self, optimizer):
         # Older Studio checkpoints stored both SH bands in one Adam group. The
         # trainer restores that layout first, so split its moments at the same
@@ -328,7 +354,7 @@ class BoundPipeline(GaussianPipeline):
         if "sh" in self.model._parameters:
             self._split_checkpoint_sh(optimizer)
         # Refinement starts at iteration one, independently of the input checkpoint.
-        super().update_learning_rates(step + 1, optimizer)
+        super().update_learning_rates(step if self.config.data.sugar_dtu else step + 1, optimizer)
         t = min((step + 1) / 30000, 1)
         config = self.config.train
         position_lr = math.exp((1 - t) * math.log(config.means_lr) + t * math.log(config.means_lr_final))
@@ -341,13 +367,17 @@ class BoundPipeline(GaussianPipeline):
             [self.data.frames[i].camera.origin for i in self.data.train_indices]
         )
         extent = 1.1 * (centers - centers.mean(0)).norm(dim=-1).max()
-        self.data.initialization_report.update(
-            policy="Gaussian checkpoint with mesh-bound barycentric centers"
-        )
+        self.data.initialization_report.update(policy=(
+            "Colored mesh and checkpoint cameras" if self.config.data.sugar_dtu
+            else "Gaussian checkpoint with mesh-bound barycentric centers"
+        ))
         model = BoundGaussians(
             self.config, points, colors, thickness=max(float(extent) * 1e-6, 1e-12)
         )
-        self.vertex_lr_scale = 10 * float(extent) / math.sqrt(len(model.vertices))
+        # The DTU invocation uses the requested foreground vertex budget
+        # in the position schedule even if decimation produced fewer vertices.
+        target = 1_000_000 if self.config.data.sugar_dtu else len(model.vertices)
+        self.vertex_lr_scale = 10 * float(extent) / math.sqrt(target)
         return model
 
     def after_backward(self, output):

@@ -206,7 +206,9 @@ class FrameCache:
         self.device = device
         self.depth_scale = prior_depth_scale(root) if recipe.depth_weight or recipe.sh_weight else 1.0
         free = torch.cuda.mem_get_info(device.index)[0] if device.type == "cuda" else 2 << 30
-        self.budget = min(3 << 30, free // 3)
+        # At R2 the 383 Caterpillar views need 4.54 GiB including full-size
+        # LNCC images. A smaller cap evicts most views before their next use.
+        self.budget = min(6 << 30, free // 3)
         self.size = 0
         self.entries = OrderedDict()
 

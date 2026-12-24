@@ -314,20 +314,33 @@ class DataManager:
         camera = frame.camera
         width = max(1, camera.width // self.config.downscale)
         height = max(1, camera.height // self.config.downscale)
+        cached_rgba = getattr(self.config, "qgs_rgba_cache", False)
+        raw_rgba = any(getattr(self.config, key, False)
+                       for key in ("sof_raw_rgba", "gggs_raw_rgba", "gsdf_dtu"))
         with Image.open(frame.image) as pil:
-            if pil.size != (camera.width, camera.height):
+            if cached_rgba and (pil.mode != "RGBA" or frame.mask is not None):
+                raise ValueError("QGS needs precomputed RGBA with no separate mask")
+            expected = (width, height) if cached_rgba else (camera.width, camera.height)
+            if pil.size != expected:
                 raise ValueError(f"camera/image resolution mismatch: {frame.image}")
-            rgba = (
-                np.asarray(
-                    pil.convert("RGBA").resize(
-                        (width, height), Image.Resampling.LANCZOS
-                    ),
+            if getattr(self.config, "sugar_dtu", False):
+                if pil.mode != "RGBA" or frame.mask is not None:
+                    raise ValueError("SuGaR DTU expects the original RGBA images")
+                rgba = np.asarray(pil.resize((width, height)), np.float32) / 255
+                raw_rgba = True
+            elif raw_rgba:
+                if pil.mode != "RGBA" or frame.mask is not None:
+                    raise ValueError("Raw RGB training requires RGBA and no secondary mask")
+                # Resize each channel independently to avoid premultiplication at silhouettes.
+                rgba = np.stack([np.asarray(b.resize((width, height)), np.float32)
+                                 for b in pil.split()], -1) / 255
+            else:
+                rgba = np.asarray(
+                    pil.convert("RGBA").resize((width, height), Image.Resampling.LANCZOS),
                     np.float32,
-                )
-                / 255
-            )
+                ) / 255
         mask = rgba[..., 3:4]
-        image = rgba[..., :3] * mask + self.background * (1 - mask)
+        image = rgba[..., :3] if raw_rgba else rgba[..., :3] * mask + self.background * (1 - mask)
         if frame.mask:
             with Image.open(frame.mask) as pil:
                 mask *= (
@@ -349,6 +362,9 @@ class DataManager:
             "mask": torch.from_numpy(mask),
             "index": index,
         }
+        if cached_rgba:
+            # Alpha gates the photometric target. Patch correlation uses the raw RGB.
+            result["raw_image"] = torch.from_numpy(rgba[..., :3])
         if frame.prior:
             with np.load(frame.prior, allow_pickle=False) as prior:
                 for key in ("depth", "normal", "confidence"):

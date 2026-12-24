@@ -5,7 +5,7 @@ import torch.nn.functional as F
 
 from ..losses import normal_consistency, paper_photometric_loss, surface_depth_geometry
 from .base import SurfaceMethod
-from ..config import ExportConfig
+from ..config import ExportConfig, StudioConfig
 
 
 @dataclass
@@ -14,6 +14,54 @@ class GOFExportConfig(ExportConfig):
     frustum_near: float = 0.02
     frustum_far: float = 1e6
     filter_mesh: bool = False
+
+
+@dataclass
+class GOFConfig(StudioConfig):
+    author_recipe: bool = False
+    # The upstream DTU script overrides both defaults of the training entry.
+    gof_profile: str = "dtu"
+    # Earlier Studio checkpoints differentiated the regularized ray scale.
+    gof_scale_gradient: str = "analytic"
+    gof_ray_form: str = "centered"
+    gof_camera_sampling: str = "shuffle"
+
+    def validate(self):
+        if type(self.author_recipe) is not bool or self.author_recipe != (
+            self.render.backend == "cuda-gof-dtu"
+        ):
+            raise ValueError("GOF author_recipe and cuda-gof-dtu must be selected together")
+        if self.gof_profile not in ("dtu", "train-defaults") or (
+            not self.author_recipe and self.gof_profile != "dtu"
+        ):
+            raise ValueError("GOF train-defaults requires cuda-gof-dtu with author_recipe=true")
+        if self.gof_scale_gradient not in ("analytic", "author") or (
+            not self.author_recipe and self.gof_scale_gradient != "analytic"
+        ):
+            raise ValueError("GOF scale gradient must be analytic or, on cuda-gof-dtu, author")
+        if self.gof_ray_form not in ("centered", "quadratic") or (
+            self.gof_ray_form == "quadratic" and self.gof_scale_gradient != "author"
+        ):
+            raise ValueError("GOF quadratic ray form requires the author scale gradient")
+        if self.gof_camera_sampling not in ("shuffle", "author") or (
+            self.gof_camera_sampling == "author" and not self.author_recipe
+        ):
+            raise ValueError("GOF author camera sampling requires cuda-gof-dtu")
+        if self.author_recipe:
+            if (self.model.appearance or self.model.paper_decoupled_appearance
+                    or self.model.sh_degree != 3 or self.data.init_from_priors
+                    or self.data.init_mask_filter != "none" or self.loss.multiview):
+                raise ValueError("GOF DTU requires COLMAP seeds, degree 3 and profile-specific appearance")
+            self.model.paper_sh_lr_split = True
+            self.render.background = (0., 0., 0.)
+            self.render.near, self.render.far = .2, 100.
+            self.render.eps2d = 0.
+            self.loss.geometric_start = 15000
+            self.loss.depth_distortion = 1000. if self.gof_profile == "dtu" else 100.
+            self.loss.normal = .05
+            self.export.binary_steps = 8
+            self.export.seed_opacity_min = 0.
+        return super().validate()
 
 
 class GOF(SurfaceMethod):
@@ -27,6 +75,12 @@ class GOF(SurfaceMethod):
 
     @classmethod
     def make_pipeline(cls, config):
+        if getattr(config, "author_recipe", False):
+            from ..gof_recipe import DTUPipeline, update
+
+            method = cls(config)
+            method.training_step = update
+            return DTUPipeline(config, method)
         if config.render.backend == "gof-rays":
             from .surface_pipeline import SurfacePipeline
 
@@ -35,7 +89,7 @@ class GOF(SurfaceMethod):
 
     @classmethod
     def default_config(cls):
-        config = super().default_config()
+        config = GOFConfig(method=cls.name)
         if cls.author_defaults:
             config.render.backend = "gof-rays"
             config.render.background = (0.0, 0.0, 0.0)

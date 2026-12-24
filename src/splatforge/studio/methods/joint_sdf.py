@@ -18,7 +18,7 @@ from ..pipeline import GaussianPipeline
 from ..densification import GaussianDensifier
 from ..renderers import GaussianView, project_geometry
 from ._gsdf_runtime import _normal_loss
-from .gsdf_field import ProgressiveGrid, normal_variation, smoothing_weight, sphere_network
+from .gsdf_field import ProgressiveGrid, normal_variation, smoothing_weight, sphere_network, radiance_network
 from .scaffold_growth import ScaffoldGrowth
 
 
@@ -29,7 +29,8 @@ def _depth_loss(prediction, target, radius, cutoff):
 
 
 class JointScene(GaussianScene):
-    def __init__(self, points, colors, config, n_views, *, legacy=False, fourier=False, native_cuda=False):
+    def __init__(self, points, colors, config, n_views, *, legacy=False, fourier=False, native_cuda=False, dtu=False):
+        self.dtu = dtu
         self.legacy = legacy
         self.fourier = fourier or legacy
         if native_cuda and self.fourier:
@@ -71,7 +72,7 @@ class JointScene(GaussianScene):
             feature_count = 16
         else:
             self.encoding = ProgressiveGrid(
-                config.geometry_profile, config.hash_log2_size, native_cuda=native_cuda
+                config.geometry_profile, config.hash_log2_size, native_cuda=native_cuda, dtu_addressing=dtu
             ).to(points)
             self.geometry = sphere_network(self.encoding.channels).to(points)
             feature_count = 64
@@ -83,6 +84,15 @@ class JointScene(GaussianScene):
         self.register_buffer(
             "radius", (points.amax(0) - points.amin(0)).norm().clamp_min(1e-4) / 2
         )
+        if dtu:
+            self.center.zero_()
+            self.radius.fill_(.7)
+            self.appearance_sdf = radiance_network(64).to(points)
+            self.log_sharpness = nn.Parameter(points.new_tensor(.3))
+            self.encoding_bg = ProgressiveGrid("dtu", min(19, config.hash_log2_size), native_cuda=native_cuda).to(points)
+            self.density_bg = nn.Sequential(nn.Linear(32, 64), nn.ReLU(), nn.Linear(64, 8)).to(points)
+            self.radiance_bg = radiance_network(8, background=True).to(points)
+            self.register_buffer("num_rays", torch.tensor(256, device=points.device))
         self.register_buffer(
             "joint_updates", torch.zeros((), dtype=torch.long, device=points.device)
         )
@@ -205,6 +215,15 @@ class JointScene(GaussianScene):
             groups.append({"name": name, "lr": rate, "params": [self.params[name]]})
         for name, rate in heads:
             groups.append({"name": name, "lr": rate, "params": list(getattr(self, name).parameters())})
+        if self.dtu:
+            for name, modules in (
+                ("geometry", [self.encoding, self.geometry]), ("radiance", [self.appearance_sdf]),
+                ("background", [self.encoding_bg, self.density_bg, self.radiance_bg]),
+            ):
+                groups.append(dict(name=name, lr=.01, betas=(.9, .99),
+                                   params=[p for module in modules for p in module.parameters()]))
+            groups.append(dict(name="variance", lr=.001, betas=(.9, .99), params=[self.log_sharpness]))
+            return groups
         if not self.fourier:
             groups.append({"name": "sdf_grid", "lr": 0.01, "betas": (0.9, 0.99),
                            "params": list(self.encoding.parameters())})
@@ -233,15 +252,21 @@ class JointPipeline(GaussianPipeline):
 
     def make_model(self, points, colors):
         architecture = self.config.model.architecture
-        return JointScene(
+        scene = JointScene(
             points, colors, self.config.model, len(self.data.frames),
             legacy=architecture == "legacy-fourier", fourier=architecture != "scaffold-grid",
-            native_cuda=self.config.render.native_cuda,
+            native_cuda=self.config.render.native_cuda, dtu=self.config.data.gsdf_dtu,
         )
+        if self.config.train.gsdf_grid == "tinycudann":
+            scene.encoding.enable_tcnn()
+            scene.encoding_bg.enable_tcnn()
+        return scene
 
     def load_state_dict(self, state):
         legacy = "anchor_mlp.0.weight" in state["model"]
         fourier = "encoding.tables.0" not in state["model"]
+        if self.config.train.gsdf_grid == "tinycudann" and (legacy or fourier):
+            raise ValueError("tinycudann cannot restore a non-grid checkpoint")
         if self.model.legacy != legacy or self.model.fourier != fourier:
             points = state["model"]["params.means"].to(self.model.device)
             self.model = JointScene(
@@ -254,6 +279,21 @@ class JointPipeline(GaussianPipeline):
         density_type = ScaffoldGrowth if "offset_visits" in state["densifier"] else GaussianDensifier
         if type(self.densifier) is not density_type:
             self.densifier = density_type(self.config.densify, self.model, extent=self.camera_extent)
+        if self.model.dtu:
+            saved = state["model"]
+            shallow = "radiance_bg.4.weight" not in saved
+            if shallow != (len(self.model.radiance_bg) == 4):
+                self.model.radiance_bg = radiance_network(
+                    8, background=True, legacy_background=shallow,
+                ).to(self.model.means)
+            sizes = self.model.encoding.restore_layout(saved.get("encoding.lattice_sizes"),
+                                                       int(saved["joint_updates"]))
+            if self.model.encoding.tcnn is not None and self.model.encoding.resolutions[5] != 129:
+                raise ValueError("tinycudann needs the DTU lattice layout")
+            state = {**state, "model": {**saved, "encoding.lattice_sizes": sizes}}
+        if self.model.dtu and "occupancy.occs" in state["model"]:
+            from .gsdf_field import background_grid
+            self.model.occupancy = background_grid(self.model.device)
         super().load_state_dict(state)
         if not legacy:
             self.model.params["quats"].requires_grad_(False)
@@ -266,20 +306,73 @@ class JointPipeline(GaussianPipeline):
         if self.model.legacy:
             return super().update_learning_rates(step, optimizer)
         cfg = self.config.train
+        if step == 0 and self.model.dtu and cfg.scaffold_sampling == "author":
+            self._start_scaffold()
         extent = float(self.camera_extent) if cfg.spatial_lr_scale == "camera-radius" else 1.0
         schedules = {"means": (cfg.means_lr * extent, cfg.means_lr_final * extent),
                      "offsets": (0.01 * extent, 0.0001 * extent),
                      "opacity_head": (0.002, 0.00002), "color_head": (0.008, 0.00005)}
+        epoch = step - cfg.gaussian_warmup
+        if self.model.dtu and epoch == 0:
+            from .gsdf_field import initialize_dtu_networks
+
+            # A scaffold-only checkpoint can still have the old, unused color
+            # head. Preserve its layout for Adam restore, then upgrade it once.
+            if int(self.model.joint_updates):
+                raise ValueError("cannot initialize a trained DTU field")
+            if len(self.model.radiance_bg) == 4:
+                old = list(self.model.radiance_bg.parameters())
+                group = next(g for g in optimizer.param_groups if g["name"] == "background")
+                params = group["params"]
+                if (any(p in optimizer.state for p in old)
+                        or list(map(id, params[-len(old):])) != list(map(id, old))):
+                    raise ValueError("unexpected optimizer state for the unused DTU color network")
+                with torch.random.fork_rng(devices=[]):
+                    self.model.radiance_bg = radiance_network(8, background=True).to(self.model.means)
+                params[-len(old):] = list(self.model.radiance_bg.parameters())
+            initialize_dtu_networks(self.model, cfg.seed)
+            self.model.num_rays.fill_(cfg.sdf_rays)
         fraction = min(step / 45000, 1)
         for group in optimizer.param_groups:
             if group["name"] in schedules:
                 initial, final = schedules[group["name"]]
                 group["lr"] = initial ** (1 - fraction) * final ** fraction
+            if self.model.dtu and group["name"] in ("geometry", "radiance", "background", "variance"):
+                level = sum(epoch >= edge for edge in (2000, 20000, 25000))
+                group["lr"] = (1.e-3 if group["name"] == "variance" else 1.e-2) * .1**level
+
+    @torch.no_grad()
+    def _start_scaffold(self):
+        """The DTU scaffold starts a separate sampling stream after SDF setup."""
+        import random
+
+        # The reference resets its scaffold stream to zero. The neural
+        # field is initialized independently from train.seed at the boundary.
+        random.seed(0)
+        torch.manual_seed(0)
+        model = self.model
+        for head in (model.opacity_head, model.covariance_head, model.color_head):
+            if head is model.covariance_head:
+                # A dormant 32 -> 32 -> 3 head consumes these CPU draws
+                # between opacity and covariance. It has no learned state here.
+                torch.rand((32 + 3) * (32 + 1), device="cpu")
+            for layer in head:
+                if isinstance(layer, nn.Linear):
+                    init = nn.Linear(layer.in_features, layer.out_features, device="cpu")
+                    layer.load_state_dict(init.state_dict())
 
     @torch.no_grad()
     def _anchor_visibility(self, camera):
         if not isinstance(self.densifier, ScaffoldGrowth):
             return None
+        if self.config.render.backend == "bound-ewa":
+            from ...providers.torch.gaussian.bound_ewa import _footprint
+            rot = camera.world_to_camera[:3, :3]
+            xyz = self.model.means @ rot.T + camera.world_to_camera[:3, 3]
+            frame = rot * self.model.params["offset_log_scales"].exp()[:, None]
+            cfg = self.config.render
+            return _footprint(xyz, frame, camera.K, camera.width, camera.height, cfg.eps2d,
+                              cfg.near, scaffold=True)[-1]
         view = GaussianView.from_model(self.model)
         view.scales = self.model.params["offset_log_scales"].exp()
         cfg = self.config.render
@@ -303,15 +396,25 @@ class JointPipeline(GaussianPipeline):
         output.offset_opacity = view.opacities
         output.anchor_visible = visible
         background = output.rgb.new_tensor(self.config.render.background)
-        gs_background = background if self.model.fourier else torch.rand_like(background)
+        if self.config.train.scaffold_sampling == "author":
+            # Background draws use the CPU stream. Reserve the CUDA stream
+            # for anchor growth and neural field sampling.
+            gs_background = torch.rand(3, device="cpu").to(background)
+        else:
+            gs_background = background if self.model.fourier else torch.rand_like(background)
         gs_image = output.rgb + (1 - output.alpha) * (gs_background - background)
         objective = photometric_loss if self.model.fourier else paper_photometric_loss
+        if self.config.render.backend == "bound-ewa":
+            from ...providers.torch.gaussian.bound_ewa import scaffold_photometric
+            objective = scaffold_photometric
         terms = {
             "gaussian_rgb": objective(gs_image, sample["image"], self.config.loss.ssim),
         }
         if not self.model.legacy:
             terms["gaussian_scale"] = 0.01 * view.scales.prod(dim=-1).sum() / max(1, len(view.scales))
-        if step >= self.config.train.gaussian_warmup:
+        if self.model.dtu and step >= self.config.train.gaussian_warmup:
+            terms.update(self._dtu_loss(sample, step, output, gs_background))
+        elif step >= self.config.train.gaussian_warmup:
             ids = sample["mask"][..., 0].flatten().nonzero().flatten()
             if not len(ids):
                 raise ValueError("No foreground rays for joint optimization")
@@ -378,8 +481,77 @@ class JointPipeline(GaussianPipeline):
                 terms["sdf_from_gaussian"] = sdf_loss
         return sum(terms.values()), terms, output
 
+    def _dtu_loss(self, sample, step, output, background):
+        from .gsdf_field import dtu_render
+
+        cfg = self.config
+        camera, model = sample["camera"], self.model
+        # Stage two samples one view, with replacement, including pixels
+        # outside the alpha mask. The authors do not apply a training mask.
+        iteration = step - cfg.train.gaussian_warmup
+        count = int(model.num_rays)
+        pixel = torch.randint(camera.width*camera.height, (count,), device=model.device)
+        x = pixel % camera.width
+        y = pixel // camera.width
+        xy = (torch.stack((x, y), -1)+.5-camera.K[:2, 2])/camera.K.diagonal()[:2]
+        rot = camera.world_to_camera[:3, :3]
+        rays = F.normalize(F.pad(xy, (0, 1), value=1.) @ rot, dim=-1)
+        uncovered = 1-output.alpha[y, x]
+        distance = output.radial_numerator[y, x, 0] + uncovered[:, 0]*background.mean()
+        normal = F.normalize(output.normal_numerator[y, x] @ rot + uncovered*background, dim=-1)
+        guided = iteration+1 > cfg.loss.geometric_start
+        result = dtu_render(model, camera.origin, rays, distance.detach() if guided else None,
+                            cfg.train.sdf_samples, iteration)
+        rgb, valid, ids, depth, orientation, mass, regularizer, smooth, work = result
+        terms = dict(sdf_rgb=F.l1_loss(rgb[valid], sample["image"][y, x][valid]),
+                     eikonal=.1*regularizer, smoothing=smoothing_weight(iteration, "dtu")*smooth)
+        # Separate both directions of supervision. After the joint midpoint
+        # the DTU training loop divides both coefficients by ten *each update*.
+        attenuation = 10. ** -max(iteration+1-15000, 0)
+        active = mass > 0
+        aligned = ids[active]
+        a, b = distance[aligned], depth[active]
+        loss = cfg.loss
+        gs = loss.prior_depth * _depth_loss(a, b, model.radius, .1)
+        sdf = loss.prior_depth * _depth_loss(b, a, model.radius, .1 if guided else .5)
+        if iteration+1 >= loss.geometric_start:
+            gs = gs + loss.normal * _normal_loss(normal[aligned], orientation[active].detach())
+        if guided:
+            sdf = sdf + loss.normal * _normal_loss(orientation[active], normal[aligned].detach())
+        terms.update(gaussian_from_sdf=gs*attenuation, sdf_from_gaussian=sdf*attenuation)
+        budget = cfg.train.sdf_rays * (cfg.train.sdf_samples+256)
+        self._rays_next = max(1, min(8192, int(.9*count + .1*int(count*budget/work))))
+        return terms
+
+    def statistics(self):
+        row = super().statistics()
+        if self.model.dtu:
+            row.update(rays=int(self.model.num_rays), sharpness=float((self.model.log_sharpness.detach()*10).exp()),
+                       joint_updates=int(self.model.joint_updates))
+        return row
+
     @torch.no_grad()
     def after_backward(self, output):
+        if self.model.dtu and self._growth_step >= self.config.train.gaussian_warmup:
+            # The DTU encoder masks the output of a packed table. Its hidden
+            # levels still get zero gradients, Adam steps and weight decay.
+            grid = self.model.encoding
+            if grid.tables[0].grad is not None:
+                step = self._growth_step - self.config.train.gaussian_warmup
+                for i in range(grid.level_count(step), grid.levels):
+                    table = grid.tables[i]
+                    if table.grad is None:
+                        table.grad = torch.zeros_like(table)
+            # Only the neural branches use decoupled weight decay. Keep the
+            # Gaussian Adam state and the shared Studio checkpoint layout.
+            for group in self._growth_optimizer.param_groups:
+                if group["name"] in ("geometry", "radiance", "background", "variance"):
+                    active = [p for p in group["params"] if p.grad is not None]
+                    if active:
+                        torch._foreach_mul_(active, 1. - .01*group["lr"])
+                elif self._growth_step >= 45000:
+                    for p in group["params"]:
+                        p.grad = None
         if isinstance(self.densifier, ScaffoldGrowth):
             cfg = self.config.densify
             step = self._growth_step
@@ -407,6 +579,8 @@ class JointPipeline(GaussianPipeline):
     def after_step(self, step, optimizer):
         if step > self.config.train.gaussian_warmup:
             self.model.joint_updates.add_(1)
+            if self.model.dtu:
+                self.model.num_rays.fill_(self._rays_next)
         if isinstance(self.densifier, ScaffoldGrowth):
             return
         if step > self.config.train.gaussian_warmup:
@@ -439,6 +613,42 @@ class JointPipeline(GaussianPipeline):
 
 
 class SDFMesh:
+    @staticmethod
+    def _dtu(model, path, config, field):
+        import mcubes
+
+        n = config.mesh_resolution
+        radius = float(model.radius)
+        bounds = np.full(3, radius)
+
+        def extract(lo, hi):
+            axes = [np.linspace(a, b, n, dtype=np.float32) for a, b in zip(lo, hi)]
+            slab = np.empty((n, n, 3), dtype=np.float32)
+            slab[..., 1] = axes[1][:, None]
+            slab[..., 2] = axes[2][None]
+            values = np.empty((n, n, n), dtype=np.float32)
+            for i, x in enumerate(axes[0]):
+                slab[..., 0] = x
+                values[i] = -field(slab.reshape(-1, 3)).reshape(n, n)
+                if not np.isfinite(values[i]).all():
+                    raise ValueError("Nonfinite SDF grid during DTU mesh extraction")
+            vertices, faces = mcubes.marching_cubes(values, 0.)
+            if not len(faces):
+                raise ValueError("No DTU zero crossing inside the learned field")
+            return lo + vertices.astype(np.float32)*((hi-lo)/(n-1)), faces
+
+        points, faces = extract(-bounds, bounds)
+        lo, hi = points.min(0), points.max(0)
+        margin = .1*(hi-lo)
+        lower = np.maximum(-bounds, lo-margin)
+        upper = np.minimum(bounds, hi+margin)
+        if (lower > -bounds).any() or (upper < bounds).any():
+            points, faces = extract(lower, upper)
+        write_mesh(path, points, faces)
+        return dict(exporter="gsdf", path=str(path), vertices=len(points), faces=len(faces),
+                    joint_updates=int(model.joint_updates), algorithm="marching-cubes",
+                    resolution=n, bounds=[lower.tolist(), upper.tolist()])
+
     @torch.no_grad()
     def export(self, pipeline, path, config):
         model = pipeline.model
@@ -459,6 +669,9 @@ class SDFMesh:
                 )
                 result.append(model.field(points)[0].cpu().numpy())
             return np.concatenate(result)
+
+        if getattr(model, "dtu", False):
+            return self._dtu(model, path, config, field)
 
         # Allocate scalar samples on the host. Coordinates and device tensors
         # need only a slab and a query chunk, even for a fine extraction grid.

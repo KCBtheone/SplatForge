@@ -8,8 +8,11 @@ from .milo_supervision import fuse_pivot_tsdf, mesh_interior_labels, sdf_regular
 
 
 class MiloMeshState(nn.Module):
-    def __init__(self, *, device="cpu", dtype=torch.float32, paper_geometry=False):
+    def __init__(self, *, device="cpu", dtype=torch.float32, paper_geometry=False, native=False, local_support=False):
         super().__init__()
+        self.native = native
+        self.local_support = local_support
+        self.edge_table = None
         self.paper_geometry = paper_geometry
         if paper_geometry:
             self.register_buffer("base_nonzero", torch.empty(0, 9, dtype=torch.bool, device=device))
@@ -71,6 +74,15 @@ class MiloMeshState(nn.Module):
     def forward(self, means, quaternions, log_scales):
         if not self.active:
             raise ValueError("MILo mesh state must be initialized before mesh rendering")
+        if self.native:
+            from .milo_surface import EdgeTable, supported_mesh
+            sites = gaussian_pivots(means, quaternions, log_scales, pivot_ids=self.pivot_ids).reshape(-1, 3)
+            if self.edge_table is None:
+                self.edge_table = EdgeTable(self.cells, len(sites))
+            mesh = self.edge_table.extract(sites, self.raw_sdf.tanh().reshape(-1))
+            if self.local_support:
+                return supported_mesh(mesh, sites, log_scales[self.pivot_ids])
+            return mesh
         return gaussian_pivot_mesh(means, quaternions, log_scales, self.raw_sdf, self.cells,
             pivot_ids=self.pivot_ids, radius_factor=self.radius_factor(len(means), len(self.pivot_ids)),
             filter_large_edges=self.paper_geometry)
@@ -83,7 +95,12 @@ class MiloMeshState(nn.Module):
             return False
         sites = gaussian_pivots(means, quaternions, log_scales, pivot_ids=self.pivot_ids,
                                radius_factor=self.radius_factor(len(means), len(self.pivot_ids)))
-        self.cells = triangulate_pivots_scipy_cpu_reference(sites.reshape(-1, 3))
+        if self.native:
+            from .milo_surface import triangulate
+            self.cells = triangulate(sites.reshape(-1, 3))
+            self.edge_table = None
+        else:
+            self.cells = triangulate_pivots_scipy_cpu_reference(sites.reshape(-1, 3))
         self.topology_step.fill_(step)
         return True
 
@@ -125,4 +142,5 @@ class MiloMeshState(nn.Module):
             old = getattr(self, name)
             if old.shape != state_dict[name].shape:
                 setattr(self, name, old.new_empty(state_dict[name].shape))
+        self.edge_table = None
         return super().load_state_dict(state_dict, strict=strict)

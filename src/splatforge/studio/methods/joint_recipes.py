@@ -13,6 +13,7 @@ class BoundData(DataConfig):
     surface: str = ""
     initial_iteration: int = 7000
     gaussians_per_triangle: int = 1
+    sugar_dtu: bool = False
 
 
 @dataclass
@@ -45,13 +46,18 @@ class BoundConfig(StudioConfig):
             raise ValueError("initial_iteration must be a positive integer")
         if (
             self.data.parser != "bound-input"
-            or self.render.backend != "torch"
+            or self.render.backend not in ("torch", "bound-ewa")
             or self.densify.enabled
             or self.model.appearance
         ):
             raise ValueError(
-                "The bound surface uses fixed face topology, checkpoint cameras and the Studio torch renderer"
+                "The bound surface uses fixed face topology, checkpoint cameras and a bound renderer"
             )
+        if self.render.backend == "bound-ewa" and not self.render.native_cuda:
+            raise ValueError("bound-ewa requires render.native_cuda=true")
+        if self.data.sugar_dtu and (self.data.gaussians_per_triangle != 1 or
+                                    tuple(self.render.background) != (0., 0., 0.)):
+            raise ValueError("SuGaR DTU refinement requires black background and one Gaussian per face")
         if self.export.kind not in ("gaussians", "method"):
             raise ValueError("SuGaR exports the bound surface and Gaussians together")
         return self
@@ -88,12 +94,26 @@ class SuGaR(SurfaceMethod):
         fold = 1 + cosine.where(model.aligned_edges, -cosine)
         return {"mesh_normal": self.config.loss.normal * fold.mean()}
 
+    def losses(self, pipeline, sample, output, step):
+        if not self.config.data.sugar_dtu:
+            return super().losses(pipeline, sample, output, step)
+        from ..losses import paper_photometric_loss
+
+        return {"photometric": paper_photometric_loss(output.rgb, sample["image"], self.config.loss.ssim)}
+
+
+@dataclass
+class JointData(DataConfig):
+    gsdf_dtu: bool = False
+
 
 @dataclass
 class JointTrain(TrainConfig):
     gaussian_warmup: int = 15001
     sdf_rays: int = 256
     sdf_samples: int = 24
+    scaffold_sampling: str = "studio"
+    gsdf_grid: str = "studio"
 
 
 @dataclass
@@ -122,6 +142,7 @@ class JointDensify(DensifyConfig):
 
 @dataclass
 class JointConfig(StudioConfig):
+    data: JointData = field(default_factory=JointData)
     model: JointModel = field(default_factory=JointModel)
     render: GeometryRenderConfig = field(default_factory=GeometryRenderConfig)
     densify: JointDensify = field(default_factory=JointDensify)
@@ -130,6 +151,16 @@ class JointConfig(StudioConfig):
 
     def validate(self):
         super().validate()
+        if self.train.scaffold_sampling not in ("studio", "author"):
+            raise ValueError("scaffold_sampling must be studio or author")
+        if self.train.scaffold_sampling == "author" and not self.data.gsdf_dtu:
+            raise ValueError("Author scaffold sampling requires GSDF DTU")
+        if self.train.gsdf_grid not in ("studio", "tinycudann"):
+            raise ValueError("gsdf_grid must be studio or tinycudann")
+        if self.train.gsdf_grid == "tinycudann" and not (
+            self.data.gsdf_dtu and self.render.native_cuda and self.model.hash_log2_size == 21
+        ):
+            raise ValueError("tinycudann requires the full CUDA DTU grid")
         if self.model.architecture not in ("legacy-fourier", "scaffold-fourier", "scaffold-grid"):
             raise ValueError("Unknown GSDF model architecture")
         if self.render.native_cuda and (
@@ -159,19 +190,34 @@ class JointConfig(StudioConfig):
         ):
             raise ValueError("Invalid GSDF warmup or ray sampling settings")
         if (
-            self.render.backend != "torch"
+            self.render.backend not in ("torch", "bound-ewa")
             or self.export.mesh_resolution < 4
             or self.model.appearance
         ):
             raise ValueError(
                 "GSDF requires the Studio renderer and an SDF grid of at least 4"
             )
+        if self.data.gsdf_dtu:
+            if self.model.architecture != "scaffold-grid" or self.model.geometry_profile != "dtu":
+                raise ValueError("GSDF DTU requires the DTU scaffold grid")
+            if self.data.downscale != 1 or self.data.test_every != 8:
+                raise ValueError("GSDF DTU uses the full-resolution 1:8 holdout")
+            if self.render.backend != "bound-ewa" or tuple(self.render.background) != (0., 0., 0.):
+                raise ValueError("GSDF DTU requires bound-ewa with a black base for random backgrounds")
+        if self.render.backend == "bound-ewa" and not (self.render.native_cuda and self.data.gsdf_dtu):
+            raise ValueError("GSDF bound-ewa requires the CUDA DTU recipe")
         if self.export.kind not in ("method", "mesh", "gsdf", "gaussians"):
             raise ValueError("GSDF exports its neural mesh or Gaussian representation")
         return self
 
     def to_dict(self):
         record = super().to_dict()
+        if self.train.scaffold_sampling == "studio":
+            record["train"].pop("scaffold_sampling")
+        if self.train.gsdf_grid == "studio":
+            record["train"].pop("gsdf_grid")
+        if not self.data.gsdf_dtu:
+            record["data"].pop("gsdf_dtu", None)
         # Older checkpoints have neither model option. Defaults are implicit,
         # and their actual saved tensors determine the original SDF architecture.
         for name in ("geometry_profile", "hash_log2_size"):

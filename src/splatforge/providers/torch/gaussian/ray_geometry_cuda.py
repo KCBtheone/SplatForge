@@ -9,7 +9,6 @@ zero and are never evaluated (including invalid camera-z).
 
 from __future__ import annotations
 
-import hashlib
 import os
 from pathlib import Path
 
@@ -28,17 +27,13 @@ def extension():
         if not root:
             raise RuntimeError("Set TORCH_EXTENSIONS_DIR before loading the ray geometry CUDA extension")
         source = Path(__file__).with_suffix(".cu")
-        # Generated fixed-camera reverse equations are part of the binary ID.
-        token = hashlib.sha256(
-            source.read_bytes()
-            + source.with_name("ray_geometry_reverse.cuh").read_bytes()
-        ).hexdigest()[:12]
         from ...._paths import output_path
 
-        build = output_path(Path(root).expanduser() / ("ray_geometry_" + token))
+        # Ninja tracks the included reverse-mode header when rebuilding.
+        build = output_path(Path(root).expanduser() / "ray_geometry")
         build.mkdir(parents=True, exist_ok=True)
         _extension = load(
-            name="sf_ray_geometry_" + token,
+            name="sf_ray_geometry",
             sources=[str(source)],
             build_directory=str(build),
             extra_cflags=["-O3"],

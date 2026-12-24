@@ -110,7 +110,10 @@ def test_pagas_resume_fills_missing_or_wrong_shape_views(tmp_path, monkeypatch):
     with pytest.raises(InterruptedError):
         pagas.PAGaS.train_run(cfg)
     folder = output / "refinement" / "depth"
-    first = np.load(folder / "000000.npz")["arr_0"]
+    with np.load(folder / "000000.npz") as archive:
+        first = archive[archive.files[0]]
+        assert archive.files[0] == "arr_0" and first.shape == (8, 8)
+        assert tuple(archive["image_size"]) == first.shape
     assert np.all(first[0] == 0) and np.all(first[1:] > 0)
     calls.clear()
 

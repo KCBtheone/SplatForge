@@ -22,6 +22,57 @@ from splatforge.studio.renderers import GaussianView, TorchRenderer, gof_screen_
 from splatforge.providers.torch.gaussian.reference import rotation_matrix
 
 
+def test_vcr_dtu_uses_training_foreground_and_camera_pose():
+    from types import SimpleNamespace
+    from splatforge.studio.exporters import exporters
+
+    k = torch.tensor([[4., 0., 2.], [0., 4., .5], [0., 0., 1.]])
+    transform = torch.eye(4)
+    transform[2, 3] = -2.
+    sample = {"camera": Camera(k, transform, 4, 1),
+              "mask": torch.tensor([.49, .5, 1., 1.]).reshape(1, 4, 1)}
+    scene = SimpleNamespace(_inside_trans=torch.tensor([0., 0., 3.]), _inside_scale=torch.ones(3))
+    z = torch.tensor([[1., 1., 2., float("nan")]])
+    exporter = exporters.get("vcr-dtu")()
+    filtered = exporter._bounded_depth(scene, sample, z)
+    torch.testing.assert_close(filtered, torch.tensor([[0., 1., 0., 0.]]))
+    assert z[0, 2] == 2.
+    with pytest.raises(ValueError, match="49 native"):
+        exporter.export(SimpleNamespace(config=SimpleNamespace(method="gof")), None, SimpleNamespace(kind="vcr-dtu"))
+
+
+def test_vcr_dtu_opens_channel_first_renderer_output(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from splatforge.studio.exporters import exporters
+
+    class FrameReady(Exception):
+        pass
+
+    def validate(*images, **kwargs):
+        color, depth = images
+        assert color.shape == (2, 3, 3) and color.flags.c_contiguous
+        assert depth.shape == (2, 3) and depth.flags.c_contiguous
+        assert color[1, 1].tolist() == [0, 127, 255]
+        raise FrameReady
+
+    api = SimpleNamespace(ScalableTSDFVolume=lambda **kw: None, TSDFVolumeColorType=SimpleNamespace(RGB8=1))
+    geometry = SimpleNamespace(Image=lambda x: x, RGBDImage=SimpleNamespace(create_from_color_and_depth=validate))
+    monkeypatch.setitem(sys.modules, "open3d", SimpleNamespace(pipelines=SimpleNamespace(integration=api), geometry=geometry))
+    cfg = methods.get("vcrgaus").default_config()
+    cfg.export.kind = "vcr-dtu"
+    cam = Camera(torch.eye(3), torch.eye(4), 3, 2)
+    sample = {"camera": cam, "mask": torch.ones(2, 3, 1)}
+    data = SimpleNamespace(train_indices=range(49), config=cfg.data, sample=lambda i, d: sample)
+    rgb = torch.tensor([0., .5, 1.])[:, None, None].repeat(1, 2, 3).permute(1, 2, 0)
+    assert not rgb.is_contiguous()
+    rendered = SimpleNamespace(rgb=rgb, depth=torch.ones(2, 3, 1), alpha=torch.ones(2, 3, 1))
+    p = SimpleNamespace(config=cfg, data=data, render=lambda c: rendered, model=SimpleNamespace(device="cpu"),
+                        _inside_trans=torch.zeros(3), _inside_scale=torch.full((3,), 5.))
+    with pytest.raises(FrameReady):
+        exporters.get("vcr-dtu")().export(p, tmp_path / "test.ply", cfg.export)
+
+
 def test_gof_ndc_distortion_adjoint_and_checkpoint_defaults(tmp_path):
     from splatforge.studio.config import load_config
     from splatforge.studio.methods import recipe_for
@@ -296,7 +347,9 @@ def test_one_gaussian_surface_depth(mode):
         )
         maps = render.render(view, cam)
         if mode == "sof":
-            z = 2.0 if a < 0.5 else 2 - 0.2 * np.sqrt(-2 * np.log(0.5 / a))
+            # SOF adds 1e-7 to each variance before inversion.
+            axial_sigma = np.sqrt(0.2**2 + 1.e-7)
+            z = 2.0 if a < 0.5 else 2 - axial_sigma * np.sqrt(-2 * np.log(0.5 / a))
             occupancy = min(a, 0.5)
         elif a < 0.55:
             z, occupancy = 0.0, a
@@ -410,6 +463,26 @@ def test_gof_diagonal_thin_axis_quaternion_adjoint(mixed):
         assert torch.equal(visible, plus_visible) and torch.equal(visible, minus_visible)
         difference.append((plus - minus) / (2 * h))
     torch.testing.assert_close(actual[0].double(), torch.stack(difference), atol=2e-6, rtol=3e-4)
+
+
+def test_gof_thin_variance_in_training_and_mesh():
+    from splatforge.gaussian import SurfaceOperators
+    from splatforge.studio.methods.gof_mesh import GOFField
+
+    cam = Camera(torch.tensor([[500., 0., 3.5], [0., 500., 3.5], [0., 0., 1.]]),
+                 torch.eye(4), 7, 7)
+    xyz = torch.tensor([[.0002, 0., 2.]])
+    view = GaussianView(xyz, torch.tensor([[1., 0., 0., 0.]]),
+                        torch.tensor([[.0002, .02, .02]]), torch.tensor([.8]),
+                        torch.zeros(1, 1, 3), 0)
+    cfg = methods.get("gof").default_config()
+    rendered = TorchRenderer(cfg.render, mode="gof").render(view, cam)
+    field = GOFField(view, [cam], cfg, SurfaceOperators())
+    # A ray along camera Z misses the Gaussian centre by one raw width.
+    # The projected area is independent of the additive ray variance.
+    expected = .8 * np.exp(-.5 * .0002**2 / (.0002**2 + 1.e-7))
+    assert rendered.alpha[3, 3].item() == pytest.approx(expected, rel=2e-5)
+    assert field(torch.tensor([[0., 0., 2.5]])).item() == pytest.approx(expected, rel=2e-5)
 
 
 def test_gof_thin_splat_depth_and_gradients():

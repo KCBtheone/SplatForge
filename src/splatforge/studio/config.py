@@ -150,9 +150,12 @@ class StudioConfig:
             raise ValueError("radegs_normalize_numerator must be boolean")
         if self.loss.radegs_normalize_numerator and self.method != "radegs":
             raise ValueError("Normalized normal numerator is RaDe-only")
-        if self.model.paper_decoupled_appearance and (self.method != "radegs" or self.model.appearance):
-            raise ValueError("Paper decoupled appearance is RaDe-only and excludes the legacy affine path")
-        if self.model.paper_sh_lr_split and self.method not in ("radegs", "vcrgaus", "qgs", "2dgs", "sof", "gggs", "gof"):
+        milo_dtu = self.method == "milo" and self.render.backend == "cuda-milo" and getattr(self, "author_recipe", False)
+        if self.model.paper_decoupled_appearance and ((self.method != "radegs" and not milo_dtu) or self.model.appearance):
+            raise ValueError("Paper decoupled appearance requires RaDe-GS or MILo DTU without affine appearance")
+        ambi_dtu = self.method == "ambisur" and getattr(self, "author_recipe", False)
+        if (self.model.paper_sh_lr_split and not milo_dtu and not ambi_dtu
+                and self.method not in ("radegs", "vcrgaus", "qgs", "2dgs", "sof", "gggs", "gof")):
             raise ValueError("This method does not support split SH learning rates")
         for name, value in (
             ("data.downscale", self.data.downscale),
@@ -324,4 +327,7 @@ def load_config(
         update_dataclass(owner, {parts[-1]: yaml.safe_load(raw)})
     if config.method != name:
         raise ValueError("Select the method before applying configuration overrides")
+    if (name == "milo" and config.author_recipe and "steps" not in (content or {}).get("train", {})
+            and not any(item.partition("=")[0] == "train.steps" for item in overrides)):
+        config.train.steps = 30000
     return config.validate()

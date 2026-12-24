@@ -54,29 +54,28 @@ from the paper's prior-model configuration.
 | Recipe | Included mechanisms | Default backend / export |
 | --- | --- | --- |
 | `radegs` | Per-pixel plane depth and normals, depth-normal consistency, optional distortion and multiview terms | `gsplat-radegs-moments` / TSDF |
-| `ambisur` | Ray-color ambiguity, SH filtering, prior supervision, gradient-isolated geometry constraints | Torch / TSDF |
+| `ambisur` | Ray-color ambiguity, SH filtering, prior supervision, gradient-isolated geometry constraints | Torch / TSDF, optional CUDA DTU training and fusion |
 | `ambisur-tnt` | Scene-specific AmbiSuR training, aligned metric priors, multi-view LNCC, and bounded fusion | Triton / Open3D TSDF |
 | `gof` | Ray-Gaussian response, normalized NDC depth distortion, opacity field and tetrahedral extraction | `gof-rays` / GOF isosurface |
 | `vcrgaus` | Tangent-plane depth, normal supervision and distortion | Native CUDA / TSDF |
 | `pgsr` | Planar Gaussians, depth normals and multiview consistency | `gsplat-pgsr` / TSDF |
 | `unbiased-surfel` | Corrected surfel depth and depth convergence | `unbiased-native` / TSDF |
-| `milo` | RaDe-GS-based Gaussian training and mesh-in-the-loop optimization | `torch-batched` and SciPy topology / optimized mesh |
-| `pagas` | Optimize positive depths along camera rays using multi-view Gaussian splats | `pixel-gaussians` / depth NPZ |
+| `milo` | RaDe-GS-based Gaussian training and mesh-in-the-loop optimization | `torch-batched` and SciPy by default, or [CUDA and CGAL for DTU](#milo-on-cuda) |
+| `pagas` | Optimize positive depths along camera rays using multi-view Gaussian splats | `pixel-gaussians` / depth NPZ or DTU mesh PLY |
 | `2dgs` | Perspective-correct disk intersections, depth distortion and depth normals | `surface-rays` / TSDF or two-scale Gaussian PLY |
-| `sof` | One-sided ray vacancy and an edge-aware normal loss | `surface-rays` / tetrahedral mesh or Gaussian PLY |
-| `gggs` | Symmetric vacancy and implicit median-depth gradients | `surface-rays` / tetrahedral mesh or Gaussian PLY |
+| `sof` | Ordered ray extinction and surface normals | `surface-rays` / tetrahedral mesh, TSDF or Gaussian PLY |
+| `gggs` | Symmetric vacancy and implicit median-depth gradients | `surface-rays` / tetrahedral mesh, TSDF or Gaussian PLY |
 | `softgs` | Source charts and sparse-control deformation of centers, covariance and SH | `softgs-charts` / source operator or edited PLY |
-| `sugar` | Optimize Gaussians attached to a triangle mesh | Torch / bound surface and Gaussian PLY |
+| `sugar` | Optimize Gaussians attached to a triangle mesh | Torch or `bound-ewa` / bound surface and Gaussian PLY |
 | `qgs` | Signed quadratic patches, ray intersections and geodesic attenuation | `surface-rays` / TSDF or six-scale-parameter PLY |
-| `gsdf` | Joint optimization of view-conditioned Gaussian anchors and a neural SDF | Torch / learned SDF mesh or Gaussian anchors and decoder weights |
+| `gsdf` | Joint optimization of view-conditioned Gaussian anchors and a neural SDF | Torch or `bound-ewa` / learned SDF mesh or Gaussian anchors and decoder weights |
 
 ### Training and exporting the surface recipes
 
-Install `splatforge[studio]` and a PyTorch build for the selected device. The
-native defaults use Studio's Python implementations. CPU and CUDA use the same
-tensor operations. The tensor ray renderers are intended for development and
-bounded previews. Paper-quality reconstruction and full-scene training speed
-require separate evaluation.
+Install `splatforge[studio]` and a PyTorch build for the selected device.
+Studio uses PyTorch tensor operations by default on CPU and CUDA. See
+[Native CUDA operators](#native-cuda-operators) to enable the compiled kernels.
+The surface recipes are intended for development and bounded previews.
 
 Install `splatforge[mesh]` for the default bounded QGS and 2DGS mesh export.
 QGS uses a 0.004-unit voxel, a 0.016-unit truncation band and a 3-unit depth
@@ -97,6 +96,158 @@ tangent scales. SOF and GGGS evaluate their respective fields for tetrahedral
 extraction. Use `sf-eval --run outputs/qgs --split train` to evaluate training
 views. Use a held-out split to measure generalization.
 
+### 2DGS on DTU scan24
+
+The Studio renderer supports perspective disks with GPU tile lists and a
+fused intersection and compositing pass. It needs CUDA PyTorch, CuPy, Ninja,
+the CUDA toolkit, and a writable `TORCH_EXTENSIONS_DIR`. The kernel returns
+the squared depth distortion used by this recipe. Use the tensor renderer
+for the absolute pairwise distortion map.
+
+Use the original RGB images for the white-background scan24 comparison.
+The [DTU settings](https://github.com/hbb1/2d-gaussian-splatting/blob/main/scripts/dtu_eval.py)
+select the median depth and retain the largest connected mesh component.
+The training option `author_recipe=true` applies opacity resets after
+growth and pruning, with the first white-background reset at iteration 500.
+It also selects the single-component mesh for bounded fusion.
+
+```bash
+export TORCH_EXTENSIONS_DIR="$PWD/outputs/extensions"
+sf-train 2dgs --data /path/to/scan24 --output outputs/disks-scan24 \
+  --steps 30000 --device cuda --set author_recipe=true \
+  --set render.native_cuda=true --set render.fused_rasterizer=true \
+  --set 'render.background=[1.0,1.0,1.0]' --set render.depth_ratio=1.0 \
+  --set data.parser=colmap --set data.test_every=0 --set data.downscale=2 \
+  --set data.images=images --set data.masks=__no_external_masks__ \
+  --set data.priors=__no_priors__ --set data.cache_images=49 \
+  --set loss.depth_distortion=1000.0 --set densify.prune_opacity=0.05 \
+  --set train.seed=42 --set train.log_every=250 --set train.eval_every=0 \
+  --set train.checkpoint_every=2500 --set train.retain_checkpoints=30001 \
+  --set export.voxel_size=0.004 --set export.truncation=0.016 --set export.depth_max=3.0
+sf-export --run outputs/disks-scan24 --kind mesh
+```
+
+### QGS on DTU scan24
+
+The fused CUDA renderer uses signed quadratic intersections, geodesic
+attenuation and an eight-entry queue at each pixel. Use the same CUDA
+dependencies as for the disk renderer. No external QGS checkout is needed.
+
+This command matches the project's [QGS](https://github.com/will-zzy/QGS)
+scan24 run with a cached RGBA image for each view. The COLMAP cameras
+describe the original 1554 by 1162 images. The files under
+`images_undistorted_0.5` must be 777 by 581 with the original names.
+The loader scales the intrinsics once and reads alpha directly. The
+photometric target uses RGB multiplied by alpha. Patch correlation uses
+the underlying RGB. Keep the external mask directory disabled.
+
+```bash
+export TORCH_EXTENSIONS_DIR="$PWD/outputs/extensions"
+sf-train qgs --data /path/to/scan24 --output outputs/qgs-scan24 \
+  --steps 30000 --device cuda --set author_recipe=true \
+  --set render.native_cuda=true --set render.fused_rasterizer=true \
+  --set data.parser=colmap --set data.downscale=2 --set data.test_every=0 \
+  --set data.images=images_undistorted_0.5 --set data.qgs_rgba_cache=true \
+  --set data.masks=__no_external_masks__ --set data.priors=__no_priors__ \
+  --set data.cache_images=49 --set loss.depth_distortion=10000.0 \
+  --set loss.normal=0.03 --set loss.multiview_photometric=0.5 \
+  --set densify.gradient_threshold=1.0 --set densify.prune_opacity=0.05 \
+  --set train.seed=42 --set train.log_every=250 --set train.eval_every=0 \
+  --set train.checkpoint_every=2500 --set train.retain_checkpoints=30001 \
+  --set export.voxel_size=0.004 --set export.truncation=0.016 --set export.depth_max=3.0
+sf-export --run outputs/qgs-scan24 --kind mesh --set export.tsdf_backend=open3d-surface-vbg
+```
+
+This recipe supervises alpha from the first step. Depth distortion starts
+after 3,000 steps. Observed-mask normals, multiview geometry and patch
+correlation start after 7,000. The export uses expected depth and the
+largest 50 connected components with at least 50 faces. The benchmark
+fuses an Open3D voxel block grid with 8 voxels per block edge and a
+weight threshold of zero. Install an Open3D build with CUDA for this
+export on a GPU. The original `open3d-surface` backend remains available
+for a separate ScalableTSDFVolume comparison.
+
+### SOF on DTU scan24
+
+The [SOF training code](https://github.com/r4dl/SOF/blob/main/train.py)
+uses the original color channels for the scan24 run. The final loss branch
+selects uncorrected L1 when PGSR appearance is off, even when the first
+branch computes decoupled appearance. Keep the RGBA inputs under `images`
+at full resolution. The loader resizes each channel independently. The
+42 training images exclude every eighth view, starting with index zero.
+
+```bash
+export TORCH_EXTENSIONS_DIR="$PWD/outputs/extensions"
+sf-train sof --data /path/to/scan24 --output outputs/sof-scan24 \
+  --steps 30000 --device cuda --set author_recipe=true \
+  --set render.native_cuda=true --set render.fused_rasterizer=true \
+  --set data.parser=colmap --set data.downscale=2 --set data.test_every=8 \
+  --set data.images=images --set data.sof_raw_rgba=true \
+  --set data.masks=__no_external_masks__ --set data.priors=__no_priors__ \
+  --set data.cache_images=49 --set model.paper_sh_lr_split=true \
+  --set 'render.background=[0.0,0.0,0.0]' --set densify.prune_opacity=0.05 \
+  --set loss.depth_distortion=1000.0 --set loss.solid_opacity=0.0 \
+  --set loss.solid_extent=0.0 --set loss.smoothness=0.0 \
+  --set train.seed=42 --set train.log_every=250 --set train.eval_every=0 \
+  --set train.checkpoint_every=2500 --set train.retain_checkpoints=30001 \
+  --set train.export_on_finish=false --set export.kind=tsdf \
+  --set export.tsdf_backend=open3d-surface-vbg --set export.mask_background=true \
+  --set export.alpha_min=0.5 --set export.voxel_size=0.002 \
+  --set export.truncation=0.016 --set export.depth_max=6.0
+sf-export --run outputs/sof-scan24 --kind tsdf
+```
+
+The fused path uses the disk renderer's CUDA dependencies and a hierarchical
+per-ray sort. Normal consistency and depth distortion start at step 15,000.
+Use a CUDA build of Open3D for the [TSDF comparison](https://github.com/r4dl/SOF/blob/main/extract_mesh_tsdf.py).
+Export refreshes the 3D filter from the saved centers and integrates training
+views with both the input alpha and the predicted occupancy at least 0.5.
+It uses 16-voxel blocks, a weight threshold of 3 and all mesh components.
+The default `--kind mesh` selects tetrahedral extraction separately.
+
+### GGGS on DTU scan24
+
+Use all 49 original RGBA views, at half resolution during training.
+The [GGGS training recipe](https://github.com/HKUST-SAIL/Gaussian-Splatting-with-Stochastic-Solids/blob/main/train.py)
+uses appearance mode 3. Studio learns one shared-channel log gain and
+offset per image for L1. SSIM uses the uncorrected prediction. The SH
+DC and higher-order learning rates are 0.0013 and 0.00011.
+
+```bash
+export TORCH_EXTENSIONS_DIR="$PWD/outputs/extensions"
+sf-train gggs --data /path/to/scan24 --output outputs/gggs-scan24 \
+  --steps 30000 --device cuda --set author_recipe=true \
+  --set render.native_cuda=true --set render.fused_rasterizer=true \
+  --set render.fused_projection=true \
+  --set data.parser=colmap --set data.downscale=2 --set data.test_every=0 \
+  --set data.images=images --set data.gggs_raw_rgba=true \
+  --set data.masks=__no_external_masks__ --set data.priors=__no_priors__ \
+  --set data.cache_images=49 --set model.paper_sh_lr_split=true \
+  --set model.appearance=true --set train.features_lr=0.0013 \
+  --set 'render.background=[0.0,0.0,0.0]' --set densify.prune_opacity=0.05 \
+  --set loss.normal=0.05 --set train.seed=42 --set train.log_every=250 \
+  --set train.eval_every=0 --set train.checkpoint_every=2500 \
+  --set train.retain_checkpoints=30001 --set train.export_on_finish=false \
+  --set export.kind=tsdf --set export.tsdf_backend=open3d-surface-vbg \
+  --set export.mask_background=true --set export.alpha_min=0.0 \
+  --set export.voxel_size=0.002 --set export.truncation=0.016 --set export.depth_max=8.0
+sf-export --run outputs/gggs-scan24 --kind tsdf
+```
+
+The fused renderer needs the same CUDA dependencies as SOF. From iteration
+7,000 it solves for median depth both at pixel centers and along rays
+projected into the neighboring camera. It evaluates 7 by 7 patches at
+half-pixel spacing. The [DTU fusion](https://github.com/HKUST-SAIL/Gaussian-Splatting-with-Stochastic-Solids/blob/main/mesh_extract.py)
+uses the stored 3D filter, input alpha at least 0.5 and the largest
+connected mesh component. Keep this result separate from the tetrahedral
+field mesh selected by `--kind mesh`.
+
+The command enables fused covariance projection and its gradients for
+both fixed cameras. With this option the 30,000-step scan24 run took
+5,263 seconds and gave a masked DTU CD of 0.373951 mm. The default
+projection took 10,826 seconds and gave 0.374217 mm in a separate run.
+GPU load varied between runs. Resume each run with its original setting.
+
 ### PAGaS
 
 PAGaS resumes from completed per-view depth maps. If a run ends during
@@ -116,6 +267,34 @@ sf-export --run outputs/pagas --kind depth
 `--steps` applies to each resolution. `data.target_view` selects one target
 by zero-based position. Refined depths are written under `refinement/depth/`.
 Resume at completed view boundaries with `--resume latest`.
+
+For scan24, use the [authors' DTU settings](https://github.com/UZ-SLAMLab/pagas/blob/main/experiments/run_pagas_DTU.sh)
+with their target and context order in `views.cfg`. The paired test starts
+from the same 2DGS mesh in both implementations. Its raycast camera-z
+depths and eroded hit masks are stored in `depth_2dgs` and `masks_2dgs`.
+
+```bash
+sf-train pagas --data /path/to/scan24 --output outputs/pagas-dtu \
+  --backend pixel-gaussians --device cuda --steps 100 \
+  --set data.pagas_dtu=true --set render.native_cuda=true \
+  --set data.depth_folder=depth_2dgs --set data.masks_folder=masks_2dgs \
+  --set data.context_views=10 --set 'data.scale_factors=[2,1]'
+sf-export --run outputs/pagas-dtu --kind depth
+sf-export --run outputs/pagas-dtu --kind mesh
+```
+
+This option uses two pyramid levels with matching, even-sized source images.
+The depth band spans 1/20 of the input depth range at each level. The
+optimizer can finish a level early when the learning rate drops below
+1e-7. The CUDA path groups projected centers into pixel bins, sorts visible
+hits by camera depth and differentiates position and size along each ray.
+For a complete native DTU run, `--kind mesh` reads the fitted depths in
+saved target order and the original scene's COLMAP cameras, RGB images
+and training masks. It writes `mesh.ply` in the run directory using Open3D.
+The [DTU settings](https://github.com/UZ-SLAMLab/pagas/blob/main/experiments/fuse_depth_DTU.sh)
+use a voxel size of 0.001, a five-voxel truncation band, a maximum depth
+of 3, a ten-pixel border, 5 × 5 mask erosion and the largest component.
+The default depth export remains available for individual views.
 
 ### SoftGS
 
@@ -144,6 +323,37 @@ sf-train sugar --data /data/scene --output outputs/sugar \
 sf-export --run outputs/sugar --kind gaussians
 ```
 
+### SuGaR on DTU scan24
+
+This command starts at the colored marching-cubes mesh produced by the
+coarse density stage. The [bound refinement](https://github.com/Anttwo/SuGaR/blob/main/sugar_trainers/refine.py)
+uses the mesh vertices and vertex colors for initialization. Only
+`cameras.json` is required in the vanilla checkpoint directory when
+`data.sugar_dtu=true`. Use the original RGBA images under `images`.
+The resize runs on RGBA before taking the first three channels.
+
+```bash
+export TORCH_EXTENSIONS_DIR="$PWD/outputs/extensions"
+sf-train sugar --data /path/to/scan24 --output outputs/sugar-scan24 \
+  --steps 15000 --device cuda --backend bound-ewa \
+  --set data.checkpoint=/path/to/vanilla --set data.surface=/path/to/colored-surface.ply \
+  --set data.sugar_dtu=true --set data.downscale=2 --set data.test_every=0 \
+  --set data.images=images --set data.cache_images=49 --set data.init_points=1000000 \
+  --set render.native_cuda=true --set 'render.background=[0.0,0.0,0.0]' \
+  --set render.near=0.2 --set render.far=100.0 --set loss.normal=0.1 \
+  --set train.seed=42 --set train.log_every=100 --set train.eval_every=0 \
+  --set train.checkpoint_every=2500 --set train.retain_checkpoints=30001 \
+  --set train.export_on_finish=false
+sf-export --run outputs/sugar-scan24 --kind gaussians
+```
+
+This recipe uses the same CUDA dependencies as the fused disk renderer.
+It fits one Gaussian per face, a normalized two-component rotation and
+a shared vertex array. The position schedule uses the requested one-million
+vertex target. Both `bound_surface.ply` and `gaussians.ply` are written.
+Score the moved mesh for geometric reconstruction. The earlier stages
+and texture atlas generation are outside this command.
+
 ### GSDF
 
 `--steps` counts total optimizer updates, including `train.gaussian_warmup`.
@@ -158,6 +368,108 @@ decoder and Fourier encoding.
 sf-train gsdf --data /data/scene --output outputs/gsdf
 sf-export --run outputs/gsdf --kind gaussians
 sf-export --run outputs/gsdf --kind mesh --set export.mesh_resolution=128
+```
+
+### GSDF on DTU scan24
+
+This run follows the [scan24 parameters](https://github.com/city-super/GSDF/blob/main/configs/dtu/scan24.yaml)
+and [joint training loop](https://github.com/city-super/GSDF/blob/main/instant_nsr/systems/neus.py).
+Use the original 1554 × 1162 RGBA images and sparse COLMAP points. The DTU
+recipe reads the RGB channels, holds out every eighth view and uses a
+foreground box from −0.7 to 0.7 along each axis. The first 15,001 updates
+train the anchors. A further 30,000 train the two representations together.
+
+The tested environment uses PyTorch 2.1.2, CUDA 11.8 and CuPy 13.6. The
+CUDA toolkit and a C++ compiler are needed for NerfAcc. Use a dedicated
+extension directory on a volume with space for builds and checkpoints.
+The scan24 recipe below also requires the `tinycudann` PyTorch bindings
+from [tiny-cuda-nn](https://github.com/NVlabs/tiny-cuda-nn/tree/master/bindings/torch)
+for the foreground and background grids. Keep them available for both
+training and mesh export.
+
+```bash
+python -m pip install 'nerfacc==0.3.3' 'PyMCubes==0.1.6' ninja
+export TORCH_EXTENSIONS_DIR="$PWD/outputs/gsdf-extensions"
+sf-train gsdf --data /path/to/scan24 --output outputs/gsdf-scan24 \
+  --steps 45001 --device cuda --backend bound-ewa \
+  --set data.parser=colmap --set data.gsdf_dtu=true --set data.downscale=1 \
+  --set data.test_every=8 --set data.images=images --set data.cache_images=42 \
+  --set data.masks=__no_external_masks__ --set data.priors=__no_priors__ \
+  --set data.init_points=1000000 --set model.geometry_profile=dtu --set model.sh_degree=0 \
+  --set render.native_cuda=true --set 'render.background=[0.0,0.0,0.0]' \
+  --set render.near=0.2 --set render.far=100.0 \
+  --set loss.prior_depth=0.01 --set loss.normal=0.01 \
+  --set train.sdf_samples=1024 --set train.sdf_rays=256 --set train.seed=42 \
+  --set train.scaffold_sampling=author --set train.gsdf_grid=tinycudann \
+  --set train.log_every=100 --set train.eval_every=0 --set train.checkpoint_every=2500 \
+  --set train.retain_checkpoints=45002 --set train.export_on_finish=false \
+  --set export.mesh_resolution=1024 --set export.query_chunk=262144
+sf-export --run outputs/gsdf-scan24 --kind mesh --device cuda
+```
+
+The `author` setting follows the separate Gaussian initialization in the
+[Scaffold setup](https://github.com/city-super/GSDF/blob/main/gaussian_splatting/utils/general_utils.py).
+It initializes this branch with seed 0, draws one camera at a time without
+replacement during warmup, and draws RGB backgrounds on the CPU.
+The neural field uses seed 42. For earlier checkpoints keep the default
+`train.scaffold_sampling=studio`. A resumed run restores its saved random
+states and remaining cameras.
+
+The `tinycudann` option uses the library's mixed-precision encoding and
+gradients with Studio's existing per-level parameters and Adam states.
+To reuse a Studio-grid checkpoint, switch at exactly 15,001 completed
+anchor updates, before the first neural update. Keep the original grid
+backend for every checkpoint with a trained field. Omitting the option
+selects the original Studio grid.
+
+The SDF branch uses 1,024 stratified samples per intersected ray until
+joint update 5,000, then two 64-sample bands around the composited distance.
+The ray count adapts to the foreground and background sample count.
+At the first joint update the four neural networks use the training seed
+independently of anchor pretraining. The background network has one hidden
+layer for density and two for color. A legacy checkpoint with a trained
+single-layer color head keeps that head on resume. To train the two-layer
+head from existing anchors, resume at step 15,001 before any field updates.
+All foreground grid levels advance their AdamW counters together, including
+levels whose features are still masked.
+Grid addressing uses single-precision level sizes. At the sixth level the
+rounded lattice spans 129 samples per dimension, exceeding the 2²¹-entry
+table. Checkpoints preserve the learned addressing scheme. After
+joint update 15,000 the training loop divides both reciprocal supervision
+weights by ten on each update. Export uses marching cubes at zero, then
+refines the bounds with a 10% margin if they shrink. A 1,024³ float32 field
+uses 4 GiB of host memory before mesh extraction.
+
+### Native CUDA operators
+
+Install CUDA-enabled PyTorch, then run
+`python -m pip install '.[studio,studio-cuda12]'` from the checkout.
+Studio compiles its CUDA source with NVRTC on first use.
+
+Use `--device cuda --set render.native_cuda=true` for training 2DGS, QGS, SOF,
+GGGS, PAGaS, SuGaR, or GSDF.
+
+```bash
+sf-train qgs --data /data/scene --output outputs/qgs-cuda \
+  --device cuda --set render.native_cuda=true
+```
+
+Pass `--device cpu` to evaluation or export to open a trained CUDA checkpoint
+with PyTorch on the CPU.
+
+The CUDA paths cover ray compositing for 2DGS, QGS, SOF, and GGGS, pixel
+compositing for PAGaS, and barycentric Gaussian placement for SuGaR. GSDF
+uses CUDA for its `scaffold-grid` interpolation and the first- and second-order
+gradients used by SDF normal losses.
+
+For SoftGS, the same training flag evaluates the source chart basis on the GPU.
+Pass `--device cuda` to edit export to apply control displacements and
+deformation gradients on the GPU. Chart fitting, the constrained solve,
+covariance factorization, and PLY writing run on the CPU.
+
+```bash
+sf-export --run outputs/softgs --kind edit --device cuda \
+  --set export.target_controls=/data/target.npy
 ```
 
 ### Author implementation comparisons
@@ -261,6 +573,108 @@ The native extension builds on first use. Set `TORCH_EXTENSIONS_DIR` to
 choose the cache location. Studio's VCR-GauS exporter uses centred intrinsics
 and Open3D TSDF by default.
 
+For the scan24 R2 benchmark, use all 49 views and the matching DSINE
+priors. The saved training configuration for the reference run records
+`loss_weight.l1_scale=1`. The standalone preset keeps its earlier value of
+0.5. Select the recorded weight explicitly when training a new model.
+
+```bash
+splatforge train vcrgaus --data /path/to/scan24 --output outputs/vcr-r2 \
+  --steps 30000 --set data.parser=colmap --set data.downscale=2 \
+  --set data.priors=normal_npz_indoor --set data.cache_images=49 \
+  --set loss.l1_scale=1.0 --set train.export_on_finish=false
+splatforge export --run outputs/vcr-r2 --kind vcr-dtu
+```
+
+The `vcr-dtu` export uses the training image alpha channel, the normalized
+scene box and the largest connected surface. Its voxel size is 4 mm,
+with a 20 mm fusion band and maximum depth of 3 m. The semantic background
+probability threshold in the [reference export](https://github.com/HLinChen/VCR-GauS/blob/main/tools/mesh_utils.py)
+does not apply to rendered opacity on this scene.
+
+### GOF on CUDA
+
+The optional `cuda-gof-dtu` backend uses Studio's ray integrator, coverage
+gradients, population updates and tetrahedral exporter. The default
+`gof-rays` path remains available. The CUDA path needs PyTorch, a matching
+CUDA toolkit, Ninja and a writable `TORCH_EXTENSIONS_DIR`. Mesh export also
+requires the CGAL, GMP and MPFR development headers and libraries.
+
+```bash
+export TORCH_EXTENSIONS_DIR="$PWD/outputs/extensions"
+sf-train gof --data /path/to/scan24 --output outputs/gof-scan24 \
+  --backend cuda-gof-dtu --steps 30000 --set author_recipe=true \
+  --set gof_profile=train-defaults --set gof_scale_gradient=author \
+  --set gof_ray_form=quadratic --set gof_camera_sampling=author \
+  --set data.parser=colmap --set train.seed=42 \
+  --set data.test_every=0 --set data.downscale=2 --set data.masks=__no_external_masks__ \
+  --set data.priors=__no_priors__ --set data.cache_images=2 \
+  --set train.eval_every=0 --set train.log_every=250 --set train.checkpoint_every=6000 \
+  --set train.retain_checkpoints=30001 --set train.export_on_finish=false
+sf-export --run outputs/gof-scan24 --kind mesh
+```
+
+For the scan24 R2 comparison, point `--data` to the COLMAP scene whose
+`images/` contains the original RGB images. Check the target if this folder
+is a symlink. The `images_rgba_backup/` variant has different RGB pixels even
+when the alpha channel is discarded. The example keeps all checkpoints.
+
+The `train-defaults` profile uses the full RGB image for L1 and weights the
+depth distortion by 100. The `dtu` profile follows the
+[authors' scene script](https://github.com/autonomousvision/gaussian-opacity-fields/blob/main/scripts/run_dtu.py)
+with per-view appearance correction and a weight of 1,000. Both activate
+geometry supervision at iteration 15,000. Switching profiles requires a
+separate run. Use `--resume latest` with the stored configuration to continue
+the same run. The exporter uses all training views and eight bisections.
+
+To reproduce the [reference CUDA scale derivative](https://github.com/autonomousvision/gaussian-opacity-fields/blob/main/submodules/diff-gaussian-rasterization/cuda_rasterizer/backward.cu#L444-L449),
+the example selects `--set gof_scale_gradient=author`. For a filtered
+standard deviation `s`, both modes use ray precision `Q = 1/(s² + 1e-7)`.
+The reference backpropagates `-2Q/s`, while the default `analytic` mode
+uses `-2sQ²` and preserves earlier Studio training behavior. The choice
+does not change a saved model's forward rendering or mesh extraction.
+Resume requires the original setting.
+
+Studio normally evaluates the ray in coordinates centered on each Gaussian
+to preserve fine detail in distant, thin splats. For comparison with the
+[reference projection](https://github.com/autonomousvision/gaussian-opacity-fields/blob/main/submodules/diff-gaussian-rasterization/cuda_rasterizer/forward.cu),
+combine `--set gof_scale_gradient=author` with `--set gof_ray_form=quadratic`.
+This stores the expanded camera-space quadratic in float32 before evaluating
+the peak. Rounding in this representation can noticeably affect opacity and
+training gradients. The field used for mesh export stays the same.
+
+With `--set gof_camera_sampling=author`, Studio shuffles the filename-sorted
+view set once and samples without replacement from that pool each cycle.
+The checkpoint keeps the partially consumed cycle and the generator state
+for the next one. The default `shuffle` retains Studio's original per-cycle
+shuffle. Both respect `train.seed`.
+
+### MILo on CUDA
+
+The scan24 R2 run uses all 49 COLMAP views with the training PNG alpha
+channel. Use a CUDA-enabled PyTorch installation, a matching CUDA toolkit,
+Ninja, CGAL, GMP, MPFR and Open3D. Set `TORCH_EXTENSIONS_DIR` to a writable
+directory. The first invocation compiles the project kernels.
+
+```bash
+splatforge train milo --data /path/to/scan24 --output outputs/milo-r2 \
+  --backend cuda-milo --steps 30000 --set author_recipe=true \
+  --set data.parser=colmap --set data.downscale=2 --set data.test_every=0 \
+  --set data.masks=__no_external_masks__ --set data.cache_images=49 \
+  --set train.opacity_lr=0.025 --set loss.geometric_start=15000 \
+  --set loss.multiview=0.0 --set train.export_on_finish=false
+splatforge export --run outputs/milo-r2 --kind milo-dtu-vbg
+```
+
+The CUDA preset trains the Gaussian representation with progressive
+densification, separate SH learning rates and appearance correction. It builds
+the first mesh after 20,000 updates with up to 600,000 Gaussian pivots.
+The `milo-dtu-vbg` export fuses median depth on a CPU Open3D voxel block grid
+with 2 mm voxels. The `milo` export extracts the optimized zero surface.
+Each export writes `mesh.ply` in the run directory. Use separate output
+paths when comparing surfaces. Training masks and DTU evaluation masks have
+different roles. The latter are used only for scoring.
+
 ### Other backends
 
 The RaDe-GS backend is an optional external dependency. Install it in a
@@ -278,10 +692,60 @@ The reference `torch` backend can exercise RaDe-GS, AmbiSuR, and GOF on small in
 separate execution and toolchain requirements. They are explicit choices, and
 unsupported configurations raise errors.
 
-The current RaDe-GS preset starts geometric supervision at iteration 7,000
-with depth distortion weighted at zero. The MILo base preset initializes its
+The default RaDe-GS preset starts geometric supervision at iteration 7,000
+with depth distortion weighted at zero. To run scan24 R2 with Studio's own
+training loop, select `gsplat-radegs-dtu`. It uses the pinned rasterizer
+above, Studio CUDA geometry, and CuPy for SSIM. Set `TORCH_EXTENSIONS_DIR`
+to a writable directory and install Open3D for export.
+
+```bash
+sf-train radegs --backend gsplat-radegs-dtu --data /data/DTU/scan24 \
+  --output outputs/rade24 --set train.export_on_finish=false \
+  --set train.eval_every=0 --set train.retain_checkpoints=30000
+sf-export --run outputs/rade24
+```
+
+Use all 49 original RGB images without a training mask. The DTU recipe
+applies exposure to L1 only, uses separate DC and higher-order SH learning
+rates, and refreshes a camera-dependent 3D filter after population changes.
+Expected depth, normal consistency and paired-view supervision start at
+step 7,000. The checkpoint retains the raw parameters and filter. The
+Gaussian PLY bakes in the filter. The mesh uses expected depth and Open3D's
+CPU voxel block grid with 0.002 scene-unit voxels and a depth limit of 8.
+Use the original DTU masks during scoring.
+
+The MILo base preset initializes its
 mesh after 8,000 optimizer updates. Set `train.export_on_finish=false` for
 short MILo runs that end before mesh initialization.
+
+For AmbiSuR on DTU scan24 R2, point the COLMAP scene's `images` directory
+at all 49 original RGBA views. Provide a matching aligned metric depth
+file per image, for example `priors/0000.npz` with a `depth` array.
+The tested run uses DA3-BASE priors. Set `TORCH_EXTENSIONS_DIR` to a
+writable directory. Building the operators requires a CUDA toolkit
+compatible with PyTorch and Ninja. Mesh export requires Open3D.
+
+```bash
+sf-train ambisur --backend cuda-ambisur-shared --data /data/DTU/scan24 \
+  --output outputs/ambi24 --set data.parser=colmap --set data.test_every=0 \
+  --set data.masks=__no_external_masks__ --set data.priors=/data/priors/scan24 \
+  --set author_recipe=true --set fused_patch_match=true \
+  --set ambisur_camera_sampling=author --set train.eval_every=0 \
+  --set train.export_on_finish=false --set train.checkpoint_every=3000 \
+  --set train.retain_checkpoints=30001 --set train.log_every=250 \
+  --set export.kind=ambisur-dtu
+sf-export --run outputs/ambi24 --kind ambisur-dtu
+```
+
+The DTU recipe uses black background, separate SH learning rates and
+joint plane rendering for the two geometry losses. It draws a camera
+without replacement at each step when `ambisur_camera_sampling=author`.
+Keep `shuffle` for checkpoints that predate this setting. Training uses
+the RGB channels. Initialization and fusion use the alpha channel.
+The DTU exporter integrates 777 × 581 depth maps quantized at 1,000
+units per scene unit, uses a 0.002 voxel size and 0.004 truncation,
+and keeps the largest component. The scan24 benchmark transforms the
+result with `scale_mat_0` and omits external mask culling.
 
 AmbiSuR also has the explicit `torch-batched-ambisur` backend. It retains the
 original projected-center broadcast during backward while evaluating the

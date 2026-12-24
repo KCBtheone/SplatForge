@@ -53,3 +53,36 @@ class RaDeGS(SurfaceMethod):
 
     def photometric_only(self, step):
         return step < self.config.loss.geometric_start
+
+    @classmethod
+    def make_pipeline(cls, config):
+        if config.render.backend == "gsplat-radegs-dtu":
+            from ..radegs_dtu import RaDePipeline
+            return RaDePipeline(config, RaDeDTU(config))
+        return super().make_pipeline(config)
+
+
+class RaDeDTU(RaDeGS):
+    """RGB scan24 training with the RaDe-GS DTU script's actual settings."""
+    exporter = "radegs-dtu"
+
+    @classmethod
+    def default_config(cls):
+        cfg = super().default_config()
+        cfg.render.backend = "gsplat-radegs-dtu"
+        cfg.render.background = (0., 0., 0.)
+        cfg.render.eps2d = 0.
+        cfg.data.cache_images = 49
+        cfg.data.test_every = 0
+        cfg.train.seed = 0
+        cfg.model.appearance = True
+        cfg.model.paper_sh_lr_split = True
+        cfg.loss.multiview = 1.
+        cfg.loss.multiview_geometry = .02
+        cfg.loss.multiview_photometric = .3
+        cfg.loss.radegs_normalize_numerator = True
+        cfg.densify.prune_opacity = .05
+        cfg.export.voxel_size = .002
+        cfg.export.alpha_min = 0.
+        cfg.export.depth_max = 8.
+        return cfg

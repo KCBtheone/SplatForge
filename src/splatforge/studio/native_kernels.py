@@ -43,8 +43,19 @@ def _module():
         code=source,
         options=("--std=c++14", "--fmad=false"),
         name_expressions=[
-            *names, "chart_basis", "apply_controls",
+            *names, "depth_bin", "depth_blend<false>", "depth_blend<true>",
+            "chart_basis", "apply_controls", "disk_forward", "disk_backward",
             "quadric_footprint_forward", "quadric_footprint_backward",
+            "patch_keys", "patch_pixels<false>", "patch_pixels<true>",
+            "bound_ewa_pixels<true>", "bound_ewa_pixels<false>", "bound_ewa_pixels<true, true>",
+            "sf_photo<0>", "sf_photo<1>", "sf_photo<2>", "sf_photo<3>",
+            "stochastic_project<true>", "stochastic_project<false>",
+            "stochastic_keys", "stochastic_root", "stochastic_ncc", "scaffold_clip_tiles",
+            "stochastic_hits<false, false>", "stochastic_hits<true, false>",
+            "stochastic_hits<false, true>", "stochastic_hits<true, true>",
+            "stochastic_adjoint<false>", "stochastic_adjoint<true>",
+            "solid_keys", "solid_refine<4>", "solid_refine<2>",
+            "solid_pixels<0>", "solid_pixels<1>", "solid_pixels<2>",
         ],
     )
     return cupy, kernels
@@ -69,11 +80,55 @@ def _launch(name, count, like, *args, templated=True):
             else cupy.cuda.ExternalStream(stream.cuda_stream)
         )
         with shared_stream:
+            # Older torch DLPack exporters reject bool. CUDA bool outputs
+            # occupy one byte and must still share the caller's storage.
             arguments = tuple(
-                cupy.from_dlpack(arg.detach()) if isinstance(arg, torch.Tensor) else arg
+                cupy.from_dlpack(arg.detach().view(torch.uint8) if arg.dtype == torch.bool else arg.detach())
+                if isinstance(arg, torch.Tensor) else arg
                 for arg in args
             )
             kernels.get_function(name)(((count + 127) // 128,), (128,), arguments)
+
+
+
+class _DepthBlend(torch.autograd.Function):
+    """Batched PAGaS RGB and coverage for fixed cameras and fixed colors."""
+
+    @staticmethod
+    def forward(ctx, depth, ray, transforms, rgb, h, w, band):
+        n, views = depth.numel(), transforms.shape[0]
+        if (ray.shape != (views, n, 4) or transforms.shape != (views, 7)
+                or rgb.shape != (n, 3) or depth.shape != (n,)
+                or any(t.dtype != torch.float32 or not t.is_contiguous()
+                       for t in (depth, ray, transforms, rgb))
+                or any(t.requires_grad for t in (ray, transforms, rgb))):
+            raise ValueError("PAGaS requires contiguous float32 ray data, fixed transforms and colors")
+        head = torch.full((views, h+2, w+2), -1, dtype=torch.int32, device=depth.device)
+        links = head.new_empty((views, n))
+        # DepthEllipse contains three float4 values and a final scalar, aligned to 16 bytes.
+        ellipse = depth.new_empty((views, n, 16))
+        result = depth.new_empty((views, h, w, 4))
+        size = tuple(np.int32(i) for i in (n, views, h, w))
+        _launch("depth_bin", views*n, depth, depth, ray, transforms, *size,
+                head, links, ellipse, templated=False)
+        ctx.args = (*size, np.float32(band))
+        _launch("depth_blend<false>", views*h*w, depth, ellipse, head, links,
+                rgb, *ctx.args, result, np.uint64(0), np.uint64(0), templated=False)
+        ctx.save_for_backward(ellipse, head, links, rgb, result)
+        return result
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        ellipse, head, links, rgb, result = ctx.saved_tensors
+        update = result.new_zeros(rgb.size(0))
+        _launch("depth_blend<true>", result.numel()//4, result, ellipse, head, links,
+                rgb, *ctx.args, result, grad.contiguous(), update, templated=False)
+        return update, None, None, None, None, None, None
+
+
+def depth_blend(depth, rays, transforms, rgb, size, band):
+    return _DepthBlend.apply(depth, rays, transforms, rgb, *size, band)
 
 
 class _SurfaceComposite(torch.autograd.Function):

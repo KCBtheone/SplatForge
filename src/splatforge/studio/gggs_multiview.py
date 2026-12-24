@@ -86,8 +86,8 @@ def patch_correlation(depth, normals, pixels, reference, target, relative, first
     first_limit = pixels.new_tensor([reference.width - 1, reference.height - 1])
     second_limit = pixels.new_tensor([target.width - 1, target.height - 1])
     valid = (nonzero & ((pixels > 1.5) & (pixels < first_limit - 1.5)).all(-1)
-             & ((projected > 1.5) & (projected < second_limit - 1.5)).all(dim=(-2, -1))
-             & (z.abs() > 1e-10).all(dim=(-2, -1)))
+             & ((projected > 1.5) & (projected < second_limit - 1.5)).flatten(1).all(dim=1)
+             & (z.abs() > 1e-10).flatten(1).all(dim=1))
     a = sample_image(first, xy + .5, padding="border").squeeze(-1)
     b = sample_image(second, projected + .5, padding="border").squeeze(-1)
     a, b = a - a.mean(-1, keepdim=True), b - b.mean(-1, keepdim=True)
@@ -95,6 +95,28 @@ def patch_correlation(depth, normals, pixels, reference, target, relative, first
     cc = (a * b).sum(-1).square() / (va * vb + 1e-8)
     valid = valid & (va > 5e-6) & (vb > 5e-6)
     return torch.where(valid, cc, 0.), valid
+
+
+def _cuda_correlation(depth, normals, pixels, reference, target, relative, first, second):
+    import numpy as np
+    from .native_kernels import _launch
+
+    K, L = centered_intrinsics(reference).contiguous(), centered_intrinsics(target).contiguous()
+    if depth.dtype != torch.float32 or any(t.dtype != depth.dtype for t in
+            (normals, pixels, relative, K, L, first, second)):
+        raise ValueError("GGGS patch fusion needs float32 views")
+    rays = F.pad((pixels - K[:2, 2])/K.diag()[:2], (0, 1), value=1.)
+    distance = (rays*normals).sum(-1)*depth
+    usable = distance.abs() > 1.e-10
+    plane = normals / torch.where(usable, distance, 1.)[:, None]
+    data = plane.new_zeros((len(depth), 5))
+    _launch("stochastic_ncc", len(depth), plane, plane.contiguous(), pixels.contiguous(),
+            np.int32(len(depth)), first.contiguous(), second.contiguous(), K, L, relative.contiguous(),
+            np.int32(reference.width), np.int32(reference.height), np.int32(target.width), np.int32(target.height),
+            data, templated=False)
+    valid = usable & data[:, 1].bool()
+    score = data[:, 0]+((plane-plane.detach())*data[:, 2:]).sum(-1)
+    return torch.where(valid, score, 0.), valid
 
 
 def gggs_multiview_losses(pipeline, sample, output, step):
@@ -114,8 +136,15 @@ def gggs_multiview_losses(pipeline, sample, output, step):
     point = (F.pad(pixels, (0, 1), value=1.) @ torch.linalg.inv(K).T) * depth[..., None]
     relative = target.world_to_camera @ source.camera_to_world
     rotation, offset = relative[:3, :3], relative[:3, 3]
-    sampled, inside = sample_solid(pipeline.gaussian_view(), target, point @ rotation.T + offset,
-                                  pipeline.config.render.tile_event_budget)
+    projected = point @ rotation.T + offset
+    if pipeline.config.render.fused_rasterizer:
+        from ..providers.torch.gaussian.stochastic_raster import query_stochastic
+
+        sampled, inside = query_stochastic(pipeline.gaussian_view(), target, projected,
+                                          fused_projection=pipeline.config.render.fused_projection)
+    else:
+        sampled, inside = sample_solid(pipeline.gaussian_view(), target, projected,
+                                      pipeline.config.render.tile_event_budget)
     back = (sampled - offset) @ rotation
     projection = back @ K.T
     back_uv = projection[..., :2] / projection[..., 2:].clamp_min(1e-7)
@@ -130,14 +159,19 @@ def gggs_multiview_losses(pipeline, sample, output, step):
         first = (sample["image"] @ rgb_to_gray).unsqueeze(-1)
         second = (other["image"] @ rgb_to_gray).unsqueeze(-1)
         depths, normals, xy = depth[valid], F.normalize(output.normals[valid], dim=-1), pixels[valid]
-        errors, masks = [], []
-        for ids in torch.arange(len(depths), device=depth.device).split(4096):
-            cc, keep = patch_correlation(depths[ids], normals[ids], xy[ids], source, target,
-                                         relative, first, second)
-            errors.append((1 - cc).clamp(0, 2))
-            masks.append(keep)
-        errors = torch.cat(errors)
-        keep = torch.cat(masks) & (errors < .9)
+        if pipeline.config.render.fused_rasterizer:
+            cc, valid_patch = _cuda_correlation(depths, normals, xy, source, target, relative, first, second)
+            errors = (1 - cc).clamp(0, 2)
+            keep = valid_patch & (errors < .9)
+        else:
+            errors, masks = [], []
+            for ids in torch.arange(len(depths), device=depth.device).split(4096):
+                cc, keep = patch_correlation(depths[ids], normals[ids], xy[ids], source, target,
+                                             relative, first, second)
+                errors.append((1 - cc).clamp(0, 2))
+                masks.append(keep)
+            errors = torch.cat(errors)
+            keep = torch.cat(masks) & (errors < .9)
         if keep.any():
             terms["multiview_photometric"] = cfg.multiview * cfg.multiview_photometric * (weights[keep] * errors[keep]).mean()
     return terms

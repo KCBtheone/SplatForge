@@ -4,6 +4,37 @@ import math
 import torch
 
 from ...integrations.radegs_filter3d import convolve_fields, filtered_opacity_logit_limit
+from ...providers.torch.gaussian.reference import rotation_matrix
+from ..gof_recipe import DTUDensifier
+
+
+class StochasticDensifier(DTUDensifier):
+    """GGGS splits absolute-gradient outliers regardless of their size."""
+
+    @torch.no_grad()
+    def grow(self, model, optimizer, step):
+        counts = self.observations.clamp_min(1)
+        signed = self.gradient / counts >= self.config.gradient_threshold
+        votes = self.absolute / counts
+        exceptional = votes >= torch.quantile(votes, 1. - signed.float().mean())
+        scales = model.scales
+        large = scales.amax(1) > self.config.grow_scale_fraction * self.extent
+        # A small splat can receive an ordinary clone before it is split.
+        live = model.opacities >= self.config.prune_opacity
+        divide = (large & signed) | exceptional
+        keep = torch.where(live & ~divide)[0]
+        clones = torch.where(live & signed & ~large)[0]
+        splits = torch.where(live & divide)[0].repeat(2)
+        parents = torch.cat((clones, splits))
+        if not len(keep) + len(parents):
+            raise FloatingPointError("GGGS density update removed the entire population")
+        widths = scales[parents]
+        offsets = torch.normal(torch.zeros_like(widths), widths)
+        oriented = rotation_matrix(model.quats[parents]) @ offsets[..., None]
+        widths[len(clones):] /= 1.6
+        self._replace(model, optimizer, keep, parents,
+                      child_means=model.means[parents]+oriented.squeeze(-1), child_log_scales=widths.log())
+        self.absolute = torch.zeros_like(self.gradient)
 
 
 @torch.no_grad()

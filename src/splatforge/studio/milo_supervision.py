@@ -40,15 +40,30 @@ def projected_depth(points, observation):
 
 
 @torch.no_grad()
-def fuse_signed_distances(points, observations):
-    """Mean(rendered Gaussian depth - site depth); unobserved sites stay marked."""
+def fuse_signed_distances(points, observations, *, truncation=None):
+    """Fuse projected depth differences and return the number of valid depth rays.
+
+    With a truncation band, a surface far in front of a site occludes it.
+    That ray has no distance measurement at this site. If every ray occludes
+    the site it is inside, while sites with no depth rays remain unobserved.
+    """
     total = points.new_zeros(len(points))
     count = torch.zeros(len(points), dtype=torch.long, device=points.device)
+    if truncation is not None:
+        measured = torch.zeros_like(count)
     for observation in observations:
         z, depth, in_fov, present = projected_depth(points, observation)
         valid = in_fov & present
-        total += torch.where(valid, depth - z, 0)
         count += valid.to(torch.long)
+        delta = depth - z
+        if truncation is not None:
+            valid &= delta >= -truncation
+            measured += valid.to(torch.long)
+            delta = delta.clamp_max(truncation)
+        total += torch.where(valid, delta, 0)
+    if truncation is not None:
+        distances = total / measured.clamp_min(1)
+        return torch.where((count > 0) & (measured == 0), -truncation, distances), count
     return total / count.clamp_min(1), count
 
 

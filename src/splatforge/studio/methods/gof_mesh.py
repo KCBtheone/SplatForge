@@ -132,7 +132,8 @@ class GOFField:
         basis = camera.world_to_camera[:3, :3] @ rotation_matrix(scene.quats)
         projected_axes = (jacobian @ basis) * scene.scales[:, None, :]
         radius, factor = gof_screen_support(projected_axes, self.config.render.eps2d)
-        axis = basis / scene.scales[:, None, :]
+        # Use the same regularized ray precision as the GOF training pass.
+        axis = basis * (scene.scales.square() + 1.e-7).rsqrt()[:, None, :]
         origin = -(means[:, None, :] @ axis).squeeze(1)
         opacity = factor * scene.opacities
         lo = torch.trunc((centers - 0.5 - radius[:, None]) / 16)

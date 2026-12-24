@@ -70,6 +70,9 @@ class RenderOutput:
     distortion_profile: str = "both"
     camera: Camera | None = None
     gaussian_rows: torch.Tensor | None = None
+    isolated_depth: torch.Tensor | None = None
+    plane_distance: torch.Tensor | None = None
+    observed: torch.Tensor | None = None
 
     def bind_inputs(self, camera: Camera, gaussian_rows: torch.Tensor) -> RenderOutput:
         if self.camera is not None and self.camera is not camera:
@@ -103,11 +106,9 @@ class Renderer(Protocol):
     def render(self, scene: GaussianView, camera, *, selected=None) -> RenderOutput: ...
 
 
-def project_geometry(scene, camera, ops, eps2d, near=0.01):
+def project_geometry(scene, camera, ops, eps2d, near=0.01, *, ambisur_dtu=False):
     rotation = camera.world_to_camera[:3, :3]
     means = scene.means @ rotation.T + camera.world_to_camera[:3, 3]
-    cov = ops("gaussian.covariance@1", scene.quats, scene.scales)
-    cov_camera = rotation @ cov @ rotation.T
     x, y, z = means.unbind(-1)
     # Culled centers must not create enormous/rank-deficient Jacobians.
     # Their arithmetic still appears in a batched backward with zero adjoints;
@@ -118,6 +119,14 @@ def project_geometry(scene, camera, ops, eps2d, near=0.01):
     y = torch.where(active, y, torch.zeros_like(y))
     zero = torch.zeros_like(z)
     fx, fy = camera.K[0, 0], camera.K[1, 1]
+    means2d = torch.stack(
+        (fx * x / safe + camera.K[0, 2], fy * y / safe + camera.K[1, 2]), -1
+    )
+    if ambisur_dtu:
+        # Only bound the Jacobian. The projected center can lie off screen.
+        limit_x = safe * (1.3 * (camera.width / 2) / fx)
+        limit_y = safe * (1.3 * (camera.height / 2) / fy)
+        x, y = x.clamp(-limit_x, limit_x), y.clamp(-limit_y, limit_y)
     jacobian = torch.stack(
         (
             fx / safe,
@@ -129,10 +138,15 @@ def project_geometry(scene, camera, ops, eps2d, near=0.01):
         ),
         -1,
     ).reshape(-1, 2, 3)
-    means2d = torch.stack(
-        (fx * x / safe + camera.K[0, 2], fy * y / safe + camera.K[1, 2]), -1
-    )
-    screen_cov = jacobian @ cov_camera @ jacobian.transpose(-1, -2)
+    if ambisur_dtu:
+        from ..providers.torch.gaussian.ambisur_covariance import project_covariance
+        cov, cov_camera, screen_cov = project_covariance(
+            scene.quats, scene.scales, rotation, jacobian, ops
+        )
+    else:
+        cov = ops("gaussian.covariance@1", scene.quats, scene.scales)
+        cov_camera = rotation @ cov @ rotation.T
+        screen_cov = jacobian @ cov_camera @ jacobian.transpose(-1, -2)
     filtered = screen_cov + torch.eye(2, device=means.device, dtype=means.dtype) * eps2d
     return means, cov, cov_camera, jacobian, means2d, screen_cov, filtered
 
@@ -245,7 +259,10 @@ class TorchRenderer:
                 thin = scene.scales.detach().argmin(-1, keepdim=True)
                 order = (thin + thin.new_tensor([1, 2, 0])) % 3
                 basis = basis.gather(2, order[:, None].expand(-1, 3, -1))
-                sx, sy, sz = scene.scales.gather(1, order).unbind(-1)
+                # Inverse ray covariance includes the GOF variance floor.
+                # Keep the projection, opacity filter and mesh seed size intact.
+                ray_scales = (scene.scales.square() + 1.e-7).sqrt()
+                sx, sy, sz = ray_scales.gather(1, order).unbind(-1)
                 axis_weights = torch.stack(((sz / sx).square(), (sz / sy).square(),
                                             torch.ones_like(sz)), dim=-1)
                 area_weights = torch.stack((sy.reciprocal(), sx.reciprocal(),
@@ -517,6 +534,33 @@ def _gof_renderer(config, **kwargs):
 renderers.register("gof-rays", _gof_renderer)
 
 
+def _gof_dtu_factory(config, **kwargs):
+    from ..providers.torch.gaussian.gof_raster import GOFRaster
+
+    return GOFRaster(config, **kwargs)
+
+
+renderers.register("cuda-gof-dtu", _gof_dtu_factory)
+
+
+def _milo_factory(config, **kwargs):
+    from ..providers.torch.gaussian.milo_splat import MiloSplat
+
+    return MiloSplat(config, **kwargs)
+
+
+renderers.register("cuda-milo", _milo_factory)
+
+
+def _bound_ewa(config, **kwargs):
+    from ..providers.torch.gaussian.bound_ewa import BoundEWA
+
+    return BoundEWA(config, **kwargs)
+
+
+renderers.register("bound-ewa", _bound_ewa)
+
+
 def _surface_rays(config, **kwargs):
     from .methods.surface_rays import SurfaceRayRenderer
     return SurfaceRayRenderer(config, **kwargs)
@@ -545,6 +589,14 @@ def _ambisur_center_layout_factory(config, **kwargs):
 
 
 renderers.register("torch-batched-ambisur", _ambisur_center_layout_factory)
+
+
+def _ambisur_shared_factory(config, **kwargs):
+    from .ambisur_recipe import AmbiSuRDTURenderer
+    return AmbiSuRDTURenderer(config, **kwargs)
+
+
+renderers.register("cuda-ambisur-shared", _ambisur_shared_factory)
 
 
 def _ambisur_aten_factory(config, **kwargs):
@@ -681,6 +733,26 @@ def _gsplat_rade_stable_factory(config, *, mode, trunc_sigma, ops):
 
 
 renderers.register("gsplat-radegs-stable-moments", _gsplat_rade_stable_factory)
+
+
+def _radegs_dtu(config, *, mode, trunc_sigma, ops):
+    from ..integrations.gsplat_radegs_moments import GsplatRadeMomentRenderer
+    from gsplat.cuda._wrapper import spherical_harmonics
+
+    if mode != "radegs":
+        raise ValueError("gsplat-radegs-dtu requires the RaDe-GS method")
+
+    def operators(name, *args, **kwargs):
+        if name == "gaussian.sh_color@1":
+            coeff, direction = args
+            return (spherical_harmonics(kwargs["degree"], direction, coeff) + .5).clamp_min(0.)
+        return ops(name, *args, **kwargs)
+
+    return GsplatRadeMomentRenderer(config, ops=operators, stable_geometry=True,
+                                    cuda_geometry=True, depth_xy_bridge=True)
+
+
+renderers.register("gsplat-radegs-dtu", _radegs_dtu)
 
 
 def _gsplat_rade_cuda_stable_factory(config, *, mode, trunc_sigma, ops):

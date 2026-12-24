@@ -118,6 +118,16 @@ class BatchedRendererTests(unittest.TestCase):
                         self.assertIsNotNone(b.normal_numerator)
                         torch.testing.assert_close(a.normal_numerator, b.normal_numerator, atol=2e-5, rtol=2e-5)
                         torch.testing.assert_close(torch.nn.functional.normalize(a.normal_numerator, dim=-1), a.normals)
+                    elif name == "radegs":
+                        # The eager RaDe renderer exposes the pre-normalized sum.
+                        # Batched tiles return its normalized direction only.
+                        self.assertTrue(pipeline.renderer.provides_rade_normal_numerator)
+                        self.assertIsNotNone(a.normal_numerator)
+                        torch.testing.assert_close(
+                            torch.nn.functional.normalize(a.normal_numerator, dim=-1),
+                            b.normals, atol=2e-5, rtol=2e-5
+                        )
+                        self.assertIsNone(b.normal_numerator)
                     else:
                         self.assertIsNone(a.normal_numerator)
                         self.assertIsNone(b.normal_numerator)
@@ -130,7 +140,9 @@ class BatchedRendererTests(unittest.TestCase):
                             + output.distortion_l1.mean()
                             + output.distortion_l2.mean()
                             + output.ray_color.mean()
-                            + (output.normal_numerator.square().mean() if output.normal_numerator is not None else 0)
+                            # Compare the same scalar objective on both paths.
+                            + (output.normal_numerator.square().mean() if name == "gof" else 0)
+                            + (output.normals[..., 2].mean() if name == "radegs" else 0)
                         )
 
                     ga = torch.autograd.grad(loss(a), parameters, retain_graph=True)

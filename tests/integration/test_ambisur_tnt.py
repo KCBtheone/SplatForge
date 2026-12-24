@@ -20,6 +20,15 @@ def _view(device, shift=0.0):
                 torch.tensor([shift, 0.0, 0.0], device=device))
 
 
+def test_tnt_frame_cache_respects_free_memory(tmp_path, monkeypatch):
+    for free in (9 << 30, 16 << 30, 32 << 30):
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, 32 << 30))
+        cache = FrameCache(tmp_path, Recipe(), torch.device("cuda"))
+        assert cache.budget <= free // 3
+        if free >= 16 << 30:
+            assert 383*978*542*(3+5+16) <= cache.budget <= 6 << 30
+
+
 def test_legacy_priors_use_colmap_depth_scale(tmp_path):
     alignment = tmp_path / "sparse_da3_aligned" / "0"
     alignment.mkdir(parents=True)

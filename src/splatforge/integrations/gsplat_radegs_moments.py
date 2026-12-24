@@ -380,7 +380,7 @@ class GsplatRadeMomentRenderer:
         self.centered_chunk_count=len(values)
         return torch.cat(values).reshape(camera.height,camera.width,1)
 
-    def render(self, scene, camera, *, selected=None):
+    def render(self, scene, camera, *, selected=None, compute_distortion=True):
         if selected is not None:
             raise ValueError(
                 "native moment RaDe-GS does not implement an ambiguity selection mask"
@@ -427,6 +427,13 @@ class GsplatRadeMomentRenderer:
             radegs=True,
             distloss=False,
         )
+        if not compute_distortion:
+            zero = torch.zeros_like(alpha[0])
+            return RenderOutput(
+                rgb[0], alpha[0], znum[0] / alpha[0].clamp_min(1e-8),
+                F.normalize(nnum[0], dim=-1), None, zero, median[0], zero, zero,
+                xy, radii[0].amax(-1), normal_numerator=nnum[0], distortion_profile="none",
+            )
         if getattr(self,'centered_l2',False):
             variance=self.centered_l2_image(xy,conics,opacity,ray_t,planes,camera,offsets,ids)
             if self.depth_readout=='median':

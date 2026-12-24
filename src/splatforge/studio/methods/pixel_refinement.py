@@ -197,6 +197,147 @@ def _photo_loss(prediction, image, alpha, weights):
     return 0.8 * l1 + 0.2 * (1 - (numerator / denominator.clamp_min(1e-12)).mean())
 
 
+
+def _dtu_span(cameras):
+    """Median camera distance after aligning the average up vector."""
+    poses = torch.stack([c.camera_to_world for c in cameras]).double()
+    up = -poses[:, :3, 1].mean(0)
+    if up.norm() < 1.e-10:
+        raise ValueError("PAGaS DTU requires a consistent world up axis")
+    up = F.normalize(up, dim=0)
+    aligned = poses.new_tensor([0., -1., 0.])
+    v = torch.linalg.cross(up, aligned)
+    cross = torch.linalg.cross(v.expand(3, -1), torch.eye(3, dtype=poses.dtype, device=poses.device), dim=1).T
+    eye = torch.eye(3, dtype=poses.dtype, device=poses.device)
+    if up @ aligned > -1. + 1.e-10:
+        rotation = eye + cross + cross @ cross / (1. + up @ aligned)
+    else:
+        rotation = poses.new_tensor([-1., -1., 1.]).diag()
+    origin = poses[:, :3, 3] @ rotation.T
+    axis = poses[:, :3, 2] @ rotation.T
+    closest = origin - axis * (origin*axis).sum(1, keepdim=True)
+    radius = (origin - closest.quantile(.5, dim=0)).norm(dim=1).quantile(.5)
+    if radius <= 0:
+        raise ValueError("PAGaS DTU cameras have zero baseline")
+    return float(radius)
+
+
+def _pyramid_view(view, factor):
+    cam, image, depth, mask = view
+    k = cam.K.clone()
+    if factor == 2:
+        if cam.width % 2 or cam.height % 2:
+            raise ValueError("PAGaS DTU expects even image dimensions")
+        k[:2] *= .5
+        # Match the 5-tap pyramid filter, including uint8 rounding.
+        w = image.new_tensor([1., 4., 6., 4., 1.])
+        kernel = torch.outer(w, w).expand(4, 1, 5, 5).contiguous()
+        source = torch.cat((image, mask[..., None].to(image)), -1)
+        x = F.pad((source*255).round().permute(2, 0, 1)[None], (2, 2, 2, 2), mode="reflect")
+        half = F.conv2d(x, kernel, stride=2, groups=4)[0].permute(1, 2, 0)
+        half = ((half + 128) / 256).floor()
+        image = half[..., :3] / 255
+        depth = F.avg_pool2d(torch.stack((depth, (depth > 0).float())), 2)
+        depth = depth[0] / depth[1].clamp_min(.25)
+        mask = (half[..., 3] >= 128) & (depth > 0)
+    return cam, k, image*mask[..., None], depth, mask
+
+
+def _lift_depth(z):
+    # Interpolate depth itself, renormalizing the support near holes.
+    layers = torch.stack((z, (z>0).to(z)))
+    dense = F.interpolate(layers[None], scale_factor=2, mode="nearest")
+    local = F.avg_pool2d(F.pad(dense, (1, 0, 1, 0), mode="replicate"), 2, 1)[0]
+    return local[0] / local[1].clamp_min(.25)
+
+
+def _dtu_transforms(camera, rays, k, observations):
+    relative, views = [], []
+    width = .5 / (rays.norm(dim=1)*(k[0, 0]*k[1, 1]).sqrt())
+    for i, (cam, intrinsics, _, _) in enumerate(observations):
+        pose = (cam.world_to_camera @ camera.camera_to_world if i else
+                torch.eye(4, device=k.device, dtype=k.dtype))
+        r = rays @ pose[:3, :3].T
+        relative.append(torch.cat((r, width[:, None]), 1))
+        views.append(torch.cat((intrinsics[[0, 1, 0, 1], [0, 1, 2, 2]], pose[:3, 3])))
+    return torch.stack(relative), torch.stack(views)
+
+
+def _dtu_photo(output, targets, weights):
+    from ...providers.torch.gaussian.bound_ewa import _PhotoSSIM
+
+    pred = output[..., :3]
+    l1 = ((pred-targets).abs().mean(-1) * output[..., 3] * weights).mean()
+    ssim = torch.stack([_PhotoSSIM.apply(a, b, True) for a, b in zip(pred, targets)]).mean()
+    return .8*l1 + .2*ssim
+
+
+def _refine_dtu(views, steps, span, native_cuda):
+    from ..native_kernels import depth_blend
+
+    estimate = None
+    for factor in (2, 1):
+        level = [_pyramid_view(view, factor) for view in views]
+        camera, k, image, prior, mask = level[0]
+        h, w = prior.shape
+        if not mask.any() or min(h, w) < 11 or any(v[3].shape != prior.shape for v in level):
+            raise ValueError("PAGaS DTU needs nonempty aligned views of equal size")
+        rays = pixel_rays(k, width=w, height=h)[mask]
+        color = image[mask]
+        band = float((prior.max()-prior[prior>0].min())/20.)
+        # Build fixed support from the input depth at this level.
+        w2c = camera.world_to_camera
+        world = (rays * prior[mask][:, None] - w2c[:3, 3]) @ w2c[:3, :3]
+        observations, overlap = [], False
+        for index, (cam, intrinsics, truth, _, valid) in enumerate(level):
+            weights = _texture_weights(truth, valid)
+            if index:
+                support = _context_support(world, cam, intrinsics, (h, w))
+                overlap |= bool((valid & support).any())
+                truth = truth*support[..., None]
+            observations.append((cam, intrinsics, truth, weights))
+        if not overlap:
+            raise ValueError(f"No overlapping supervised depth pixels for {camera.name}")
+        if native_cuda:
+            relative, transforms = _dtu_transforms(camera, rays, k, observations)
+            targets = torch.stack([o[2] for o in observations])
+            weights = torch.stack([o[3] for o in observations])
+        initial = prior if estimate is None else _lift_depth(estimate)
+        variable = (initial[mask]/span).requires_grad_()
+        opt = torch.optim.Adam([variable], lr=1.e-5)
+        schedule = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=10)
+        for step in range(steps):
+            if opt.param_groups[0]["lr"] < 1.e-7:
+                break
+            # A fine pixel without a valid coarse neighbor has no surface.
+            # Retain zero so fusion does not add a point at the camera.
+            z = (variable*span).clamp_min(0.)
+            if native_cuda:
+                rgba = depth_blend(z, relative, transforms, color, (h, w), band)
+                loss = _dtu_photo(rgba, targets, weights)
+            else:
+                world = (rays * z[:, None] - w2c[:3, 3]) @ w2c[:3, :3]
+                sigma = z / (2 * rays.norm(dim=1) * (k[0, 0]*k[1, 1]).sqrt())
+                loss = 0.
+                for cam, intrinsics, truth, weight in observations:
+                    pred, _, coverage = splat_pixels(
+                        world, color, cam, intrinsics, (h, w), 1.42,
+                        world_sigma=sigma, depth_band=band,
+                    )
+                    loss = loss + _photo_loss(pred*coverage[..., None], truth, coverage, weight)
+                loss = loss / len(observations)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            if not (torch.isfinite(loss) & variable.grad.isfinite().all()):
+                raise FloatingPointError("Nonfinite PAGaS depth update")
+            opt.step()
+            schedule.step(loss.detach())
+        # The DTU code exports the most recent rendered depth, before the
+        # final Adam step, and passes that same map to the next level.
+        estimate = torch.zeros_like(prior).masked_scatter_(mask, z.detach())
+    return estimate
+
+
 def refine_view(target, contexts, steps, factors, world_span=None, *, native_cuda=False):
     camera, image, prior, valid = target
     if not valid.any():
@@ -283,13 +424,78 @@ def refine_view(target, contexts, steps, factors, world_span=None, *, native_cud
     return estimate
 
 
+def _fusion_depth(path, frame):
+    from PIL import ImageFilter
+
+    with np.load(path, allow_pickle=False) as saved:
+        depth = np.ascontiguousarray(saved["arr_0"], dtype=np.float32)
+    if depth.shape != (frame.camera.height, frame.camera.width):
+        raise ValueError(f"COLMAP camera dimensions do not match {frame.camera.name}")
+    # A 5 by 5 minimum on a binary image erodes the input raycast silhouette.
+    if frame.mask:
+        with Image.open(frame.mask) as mask:
+            if mask.size != (frame.camera.width, frame.camera.height):
+                raise ValueError(f"Mask dimensions do not match {frame.camera.name}")
+            interior = mask.convert("L").filter(ImageFilter.MinFilter(5))
+        depth[np.asarray(interior) == 0] = 0
+    depth[:10] = depth[-10:] = 0
+    depth[:, :10] = depth[:, -10:] = 0
+    depth[depth >= 3.] = 0
+    return depth
+
+
+def fuse_dtu_depths(data, result, targets, path):
+    """Fuse native camera-z predictions using the scan24 DTU TSDF recipe."""
+    import open3d as o3d
+
+    frames = parse_colmap(Path(data.source), DataConfig(masks=data.masks_folder)).frames
+    by_name = {frame.camera.name: frame for frame in frames}
+    if len(set(targets)) != len(targets) or not set(targets).issubset(by_name):
+        raise ValueError("PAGaS fusion needs unique target names present in COLMAP")
+    tsdf = o3d.pipelines.integration
+    volume = tsdf.ScalableTSDFVolume(voxel_length=.001, sdf_trunc=.005,
+                                     color_type=tsdf.TSDFVolumeColorType.RGB8)
+    # Depth filenames use view-plan indices, not COLMAP image IDs.
+    for index, name in enumerate(targets):
+        frame = by_name[name]
+        camera = frame.camera
+        z = _fusion_depth(result / "depth" / f"{index:06d}.npz", frame)
+        with Image.open(frame.image) as image:
+            rgb = np.asarray(image.convert("RGB"))
+        pair = o3d.geometry.RGBDImage.create_from_color_and_depth(
+            o3d.geometry.Image(rgb), o3d.geometry.Image(z), depth_scale=1., depth_trunc=3.,
+            convert_rgb_to_intensity=False,
+        )
+        k = camera.K.numpy()
+        calibration = o3d.camera.PinholeCameraIntrinsic(
+            camera.width, camera.height, k[0, 0], k[1, 1], k[0, 2] - .5, k[1, 2] - .5,
+        )
+        volume.integrate(pair, calibration, camera.world_to_camera.double().numpy())
+    mesh = volume.extract_triangle_mesh()
+    del volume
+    components, counts, _ = mesh.cluster_connected_triangles()
+    if not len(counts) or max(counts) < 50:
+        raise ValueError("PAGaS fusion has no connected surface with at least 50 faces")
+    mesh.remove_triangles_by_mask(np.asarray(counts)[np.asarray(components)] < max(counts))
+    mesh.remove_unreferenced_vertices()
+    mesh.remove_degenerate_triangles()
+    if not len(mesh.triangles) or not np.isfinite(np.asarray(mesh.vertices)).all():
+        raise ValueError("PAGaS fusion produced invalid geometry")
+    if not o3d.io.write_triangle_mesh(str(path), mesh):
+        raise OSError(f"Unable to write PAGaS mesh to {path}")
+    return dict(exporter="pagas-dtu-tsdf", path=str(path), views=len(targets),
+                vertices=len(mesh.vertices), faces=len(mesh.triangles),
+                voxel_size=.001, truncation=.005, depth_max=3.)
+
+
 def refine(config, result):
     from .pagas import _saved_view
 
     scene = Path(config.data.source)
     frames = parse_colmap(scene, DataConfig(masks=config.data.masks_folder)).frames
     by_name = {f.camera.name: f for f in frames}
-    world_span = _camera_span([frame.camera for frame in frames])
+    cameras = [frame.camera for frame in frames]
+    world_span = _dtu_span(cameras) if config.data.pagas_dtu else _camera_span(cameras)
     plan = scene / "views.cfg"
     if plan.is_file():
         lines = plan.read_text(encoding="utf-8").splitlines()
@@ -343,20 +549,25 @@ def refine(config, result):
             _load_view(by_name[n], config.data, scene, config.train.device)
             for n in [name, *neighbours[: config.data.context_views]]
         ]
-        estimate = refine_view(
-            views[0],
-            views[1:],
-            config.train.steps,
-            config.data.scale_factors,
-            world_span,
-            native_cuda=config.render.native_cuda,
-        )
+        if config.data.pagas_dtu:
+            estimate = _refine_dtu(views, config.train.steps, world_span, config.render.native_cuda)
+        else:
+            estimate = refine_view(
+                views[0],
+                views[1:],
+                config.train.steps,
+                config.data.scale_factors,
+                world_span,
+                native_cuda=config.render.native_cuda,
+            )
         output = directory / f"{i:06d}.npz"
         temp = output.with_suffix(".tmp")
         with temp.open("wb") as handle:
+            # Fusion tools that read the first NPZ member expect a 2D map.
+            # NumPy puts named arrays before any positional arrays.
             np.savez_compressed(
                 handle,
-                estimate.detach().cpu().numpy(),
+                arr_0=estimate.detach().cpu().numpy(),
                 image_size=(camera.height, camera.width),
             )
         temp.replace(output)

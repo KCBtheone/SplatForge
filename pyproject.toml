@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "splatforge"
-version = "0.1.1"
+version = "0.1.2"
 description = "An operator-first research prototype for geometry-oriented Gaussian Splatting"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -60,7 +60,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "splatforge.providers.torch.testing" = ["*.implementation.yaml"]
-"splatforge.providers.torch.gaussian" = ["*.cu", "*.cuh", "csrc/vcr_*.cu", "csrc/vcr_*.cuh", "csrc/vcr_*.cpp"]
+"splatforge.providers.torch.gaussian" = ["*.cu", "*.cuh", "gof_cells.cpp", "milo_cells.cpp", "csrc/vcr_*.cu", "csrc/vcr_*.cuh", "csrc/vcr_*.cpp"]
 "splatforge.gaussian" = ["semantics.json"]
 "splatforge.integrations" = ["*.cu", "*.h"]
 "splatforge.studio" = [

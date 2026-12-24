@@ -51,7 +51,7 @@ def restore_random_state(state):
         torch.cuda.set_rng_state_all([x.cpu() for x in state["cuda"]])
 
 
-def check_resume_configuration(current, stored):
+def check_resume_configuration(current, stored, *, checkpoint=None):
     from .config import restore_surface_loss_settings
 
     # Execution location and completion/observation cadence may change. Method,
@@ -59,8 +59,39 @@ def check_resume_configuration(current, stored):
     a = current.to_dict()
     b = json.loads(json.dumps(stored))
     a = json.loads(json.dumps(a))
+    # The grid is dormant until the GSDF neural stage. Only allow the opt-in
+    # at its exact boundary with neither field updates nor field Adam moments.
+    if (checkpoint is not None and current.method == "gsdf" and current.data.gsdf_dtu
+            and current.train.gsdf_grid == "tinycudann" and "gsdf_grid" not in b["train"]
+            and checkpoint["step"] == current.train.gaussian_warmup
+            and int(checkpoint["pipeline"]["model"]["joint_updates"]) == 0):
+        optimizer = checkpoint["optimizer"]
+        if not any(key in optimizer["state"] for group in optimizer["param_groups"]
+                   if group["name"] in ("geometry", "radiance", "background", "variance")
+                   for key in group["params"]):
+            b["train"]["gsdf_grid"] = current.train.gsdf_grid
     for record in (a, b):
         restore_surface_loss_settings(record)
+        if record.get("method") in ("milo", "2dgs", "qgs", "sof", "gggs"):
+            record.setdefault("author_recipe", False)
+        if not record["data"].get("sof_raw_rgba", False):
+            record["data"].pop("sof_raw_rgba", None)
+        if not record["data"].get("gggs_raw_rgba", False):
+            record["data"].pop("gggs_raw_rgba", None)
+        if not record["data"].get("sugar_dtu", False):
+            record["data"].pop("sugar_dtu", None)
+        if not record["data"].get("qgs_rgba_cache", False):
+            record["data"].pop("qgs_rgba_cache", None)
+        if record.get("method") == "ambisur":
+            record.setdefault("author_recipe", False)
+            record.setdefault("fused_patch_match", False)
+            record.setdefault("ambisur_camera_sampling", "shuffle")
+        if record.get("method") == "gof":
+            record.setdefault("author_recipe", False)
+            record.setdefault("gof_profile", "dtu")
+            record.setdefault("gof_scale_gradient", "analytic")
+            record.setdefault("gof_ray_form", "centered")
+            record.setdefault("gof_camera_sampling", "shuffle")
         if not record["loss"].get("radegs_normalize_numerator", False):
             record["loss"].pop("radegs_normalize_numerator", None)
         # Absence of the new disabled option has the original semantics.
@@ -71,6 +102,10 @@ def check_resume_configuration(current, stored):
             record["model"].pop("paper_sh_lr_split",None)
         if record["render"].get("native_cuda") is False:
             record["render"].pop("native_cuda")
+        if record["render"].get("fused_rasterizer") is False:
+            record["render"].pop("fused_rasterizer")
+        if record["render"].get("fused_projection") is False:
+            record["render"].pop("fused_projection")
         for key in (
             "output",
             "device",
@@ -205,7 +240,7 @@ class Trainer:
             checkpoint = load_checkpoint(path, self.config.train.device)
             if checkpoint.get("format") != "splatforge-studio-v1":
                 raise ValueError("unsupported checkpoint format")
-            check_resume_configuration(self.config, checkpoint["config"])
+            check_resume_configuration(self.config, checkpoint["config"], checkpoint=checkpoint)
             self.pipeline.load_state_dict(checkpoint["pipeline"])
             self.step = checkpoint["step"]
             self.order = checkpoint["sampler"]["order"]
@@ -248,9 +283,29 @@ class Trainer:
             self.write_state("TRAINING")
 
     def sample_index(self):
+        scaffold_deck = (getattr(self.config.train, "scaffold_sampling", "studio") == "author"
+                         and self.step < self.config.train.gaussian_warmup)
+        if (self.config.render.backend == "gsplat-radegs-dtu"
+                or scaffold_deck
+                or getattr(self.config, "ambisur_camera_sampling", "shuffle") == "author"):
+            # Trailing entries form the remaining deck. Drawing one at a
+            # time interleaves the random partner choice used by PatchMatch.
+            if self.order_offset >= len(self.order):
+                self.order = list(self.pipeline.data.train_indices)
+                self.order_offset = 0
+            chosen = random.randrange(self.order_offset, len(self.order))
+            self.order.insert(self.order_offset, self.order.pop(chosen))
+            return self.order[self.order_offset]
+        if getattr(self.config.data, "gsdf_dtu", False) and self.step >= self.config.train.gaussian_warmup:
+            self.order = [random.choice(self.pipeline.data.train_indices)]
+            self.order_offset = 0
+            return self.order[0]
         if self.order_offset >= len(self.order):
-            self.order = list(self.pipeline.data.train_indices)
-            random.shuffle(self.order)
+            if getattr(self.config, "gof_camera_sampling", "shuffle") == "author":
+                self.order = self.pipeline.camera_cycle()
+            else:
+                self.order = list(self.pipeline.data.train_indices)
+                random.shuffle(self.order)
             self.order_offset = 0
         index = self.order[self.order_offset]
         return index
@@ -308,6 +363,13 @@ class Trainer:
         self._uncommitted_update = True
 
     def _sample(self):
+        if getattr(self.config, "method", None) == "ambisur":
+            index = self.sample_index()
+            if getattr(self.config, "author_recipe", False):
+                return {"index": index, "camera": self.pipeline.training_camera(index)}
+            return self.pipeline.data.sample(index, self.config.train.device)
+        if self.config.render.backend == "cuda-gof-dtu":
+            return self.pipeline.training_view(self.sample_index())
         return self.pipeline.data.sample(self.sample_index(), self.config.train.device)
 
     def _train(self):
@@ -418,6 +480,8 @@ def load_run(root, *, device=None, checkpoint="latest.pt"):
         config.train.device = device
         if torch.device(device).type == "cpu" and getattr(config.render, "native_cuda", False):
             config.render.native_cuda = False
+            if getattr(config.render, "fused_rasterizer", False):
+                config.render.fused_rasterizer = False
     payload = load_checkpoint(root / "checkpoints" / checkpoint, config.train.device)
     pipeline = recipe.make_pipeline(config)
     pipeline.load_state_dict(payload["pipeline"])

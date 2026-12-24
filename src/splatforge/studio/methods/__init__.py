@@ -24,7 +24,10 @@ _reference = {m.name: m for m in (ReferenceQGS, ReferenceTwoDGS, ReferenceSOF, R
 
 
 def recipe_for(name, backend):
-    if name == "gof" and backend and backend != "gof-rays":
+    if name == "radegs" and backend == "gsplat-radegs-dtu":
+        from .radegs import RaDeDTU
+        return RaDeDTU
+    if name == "gof" and backend and backend not in ("gof-rays", "cuda-gof-dtu"):
         return PreviewGOF
     reference = _reference.get(name)
     if reference is not None and backend == reference.default_config().render.backend:

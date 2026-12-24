@@ -88,10 +88,11 @@ def qgs_multiview_losses(pipeline, sample, output, step):
     distances = (flat_normals * points.reshape(-1, 3)[indices]).sum(-1)
     flat_normals = flat_normals * sample["mask"].detach().reshape(-1, 1)[indices]
     rgb_to_gray = points.new_tensor([0.299, 0.587, 0.114])
-    reference = (sample["image"] @ rgb_to_gray).unsqueeze(-1)
-    other = (neighbor["image"] @ rgb_to_gray).unsqueeze(-1)
+    reference = (sample.get("raw_image", sample["image"]) @ rgb_to_gray).unsqueeze(-1)
+    other = (neighbor.get("raw_image", neighbor["image"]) @ rgb_to_gray).unsqueeze(-1)
     costs = []
-    for rows in torch.arange(len(indices), device=indices.device).split(4096):
+    chunk = 102400 if getattr(pipeline.config, "author_recipe", False) else 4096
+    for rows in torch.arange(len(indices), device=indices.device).split(chunk):
         costs.append(_patch_errors(reference, other, pixels[indices[rows]],
                                    flat_normals[rows], distances[rows], source, target,
                                    transform, cfg.patch_radius))

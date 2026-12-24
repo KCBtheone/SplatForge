@@ -23,6 +23,7 @@ class PAGaSDataConfig:
     scale_factors: list[int] = field(default_factory=lambda: [2, 1])
     context_views: int = 10
     target_view: int | None = None
+    pagas_dtu: bool = False
 
 
 @dataclass
@@ -73,6 +74,8 @@ class PAGaSConfig:
             raise ValueError("data.scale_factors must list distinct factors from coarse to fine")
         if type(self.data.context_views) is not int or self.data.context_views < 1:
             raise ValueError("data.context_views must be positive")
+        if self.data.pagas_dtu and scales != [2, 1]:
+            raise ValueError("The PAGaS DTU recipe uses scales [2, 1]")
         target = self.data.target_view
         if target is not None and (type(target) is not int or target < 0):
             raise ValueError("data.target_view must be a nonnegative view index")
@@ -91,8 +94,12 @@ class PAGaSConfig:
             raise ValueError("pixel-gaussians uses the Studio projection")
         if self.render.projection not in ("studio", "upstream"):
             raise ValueError("render.projection must be studio or upstream")
-        if self.export.kind not in ("depth", "method"):
-            raise ValueError("PAGaS exports refined depth maps")
+        if self.export.kind == "mesh":
+            if (not self.data.pagas_dtu or self.render.backend != "pixel-gaussians"
+                    or self.data.target_view is not None):
+                raise ValueError("PAGaS mesh export requires an all-view native DTU run")
+        elif self.export.kind not in ("depth", "method"):
+            raise ValueError("PAGaS exports refined depth maps or a DTU mesh")
         return self
 
 
@@ -168,6 +175,10 @@ class PAGaS:
                             shape = (image.height, image.width)
                     if not _saved_view(result, index, shape):
                         raise ValueError(f"Invalid PAGaS depth for {targets[index]}. Use sf-train --resume latest.")
+                if config.export.kind == "mesh":
+                    from .pixel_refinement import fuse_dtu_depths
+
+                    return fuse_dtu_depths(config.data, result, targets, root / "mesh.ply")
             elif _first_pending_view(views, result) is not None:
                 raise ValueError("PAGaS refinement is incomplete. Use sf-train --resume latest.")
             return {"exporter": cls.exporter, "path": str(result / "depth"), "views": len(views)}
@@ -265,7 +276,8 @@ def _train():
         masks_name=config.data.masks_folder, scale_factors=config.data.scale_factors,
         num_context_views=config.data.context_views, target_view=config.data.target_view,
         max_steps=[config.train.steps] * len(config.data.scale_factors), antialiased=True,
-        fix_opacity=True, fix_scale=True, depth_dependant_scale=True, depth_slices=[(100, 100)],
+        fix_opacity=True, fix_scale=True, depth_dependant_scale=True,
+        depth_slices=[(20, 20) if config.data.pagas_dtu else (100, 100)], early_stop=config.data.pagas_dtu,
         use_alpha_weight=True, use_color_grad_weight=True, log_every=-1, log_image_every=-1,
     )
     runner = upstream["Runner"](options)

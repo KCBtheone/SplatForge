@@ -10,6 +10,8 @@ import math
 import torch
 import torch.nn.functional as F
 
+from ..providers.torch.gaussian.reference import rotation_matrix
+from .densification import GaussianDensifier
 from .model import GaussianScene
 from .renderers import GaussianView, project_geometry
 from .tile_binning import tile_members
@@ -21,6 +23,70 @@ class GaussianContributions:
     critical_strength: torch.Tensor
     depth: torch.Tensor | None
     valid: torch.Tensor
+
+
+class ProgressiveDensifier(GaussianDensifier):
+    """DTU growth from signed and pixelwise absolute projected gradients."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.absolute = torch.zeros_like(self.gradient)
+
+    def state_dict(self):
+        return dict(super().state_dict(), absolute=self.absolute)
+
+    def load_state_dict(self, state):
+        super().load_state_dict(state)
+        self.absolute = state['absolute'].to(self.gradient)
+        if self.absolute.shape != self.gradient.shape:
+            raise ValueError('MILo DTU gradient statistics do not match restored points')
+
+    @torch.no_grad()
+    def observe(self, output, model):
+        super().observe(output, model)
+        values = output.projected_means.absgrad
+        scale = values.new_tensor([output.rgb.shape[1]/2, output.rgb.shape[0]/2])
+        self.absolute += torch.linalg.vector_norm(values * scale, dim=1) * (output.projected_radii > 0)
+
+    def _replace(self, *args, **kwargs):
+        super()._replace(*args, **kwargs)
+        self.absolute = torch.zeros_like(self.gradient)
+
+    @torch.no_grad()
+    def grow(self, model, optimizer):
+        weight = self.observations.clamp_min(1)
+        high = self.gradient >= weight * self.config.gradient_threshold
+        abs_mean = self.absolute / weight
+        cutoff = torch.quantile(abs_mean, 1 - high.float().mean())
+        # An absolute-gradient split can also accompany an ordinary clone.
+        split_abs = (abs_mean > 0) & (abs_mean >= cutoff) & high.any()
+        large = model.scales.amax(dim=1) > self.extent * self.config.grow_scale_fraction
+        live = model.opacities >= self.config.prune_opacity
+        split = (high & large) | split_abs
+        clone_ids = torch.where(live & high & ~large)[0]
+        split_ids = torch.where(live & split)[0].repeat(2)
+        keep = torch.where(live & ~split)[0]
+        parents = torch.cat((clone_ids, split_ids))
+        if not len(keep) + len(parents):
+            raise FloatingPointError('DTU pruning removed every Gaussian')
+        scale = model.scales[parents]
+        offset = (rotation_matrix(model.quats[parents]) @
+                  (torch.randn_like(scale) * scale).unsqueeze(2)).squeeze(2)
+        scale[len(clone_ids):] /= 1.6
+        self._replace(model, optimizer, keep, parents, child_means=model.means[parents] + offset,
+                      child_log_scales=scale.log())
+
+    @torch.no_grad()
+    def reset_opacity(self, model, optimizer, sigma):
+        from ..integrations.radegs_filter3d import convolve_fields
+        param = model.params['opacity_logits']
+        _, mass = convolve_fields(model.scales, torch.ones_like(param), sigma)
+        cap = (.01 / mass).clamp_max(1.)
+        param.copy_(torch.minimum(param, cap.logit()))
+        param.grad = None
+        for name in ('exp_avg', 'exp_avg_sq'):
+            if name in optimizer.state.get(param, {}):
+                optimizer.state[param][name].zero_()
 
 
 @torch.no_grad()

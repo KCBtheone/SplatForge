@@ -605,8 +605,10 @@ def gggs_median(ordered_peaks, precision, alpha, coarse_depth, ray_length, *, na
 class SurfaceRayRenderer:
     def __init__(self, config, *, mode, **unused):
         self.config, self.mode = config, mode
+        if mode == "gggs" and getattr(config, "fused_rasterizer", False):
+            self.render_training = self.render
 
-    def render(self, scene, camera, *, selected=None):
+    def render(self, scene, camera, *, selected=None, geometric=True):
         cfg, mode = self.config, self.mode
         native_cuda = getattr(cfg, "native_cuda", False)
         if native_cuda and not scene.means.is_cuda:
@@ -621,7 +623,9 @@ class SurfaceRayRenderer:
             camera = camera.to(scene.means.device, dtype=torch.float64)
         rotation = camera.world_to_camera[:3, :3]
         quats = scene.quats.to(rotation)
-        basis = rotation @ (_fused_rotation(quats) if author_quadric or author_solid else rotation_matrix(quats))
+        fast_projection = author_stochastic and getattr(cfg, "fused_projection", False)
+        if not fast_projection:
+            basis = rotation @ (_fused_rotation(quats) if author_quadric or author_solid else rotation_matrix(quats))
         center = scene.means.to(rotation) @ rotation.T + camera.world_to_camera[:3, 3]
         physical_center = center
         z = center[:, 2].clamp_min(0.02 if author_quadric else cfg.near)
@@ -651,7 +655,7 @@ class SurfaceRayRenderer:
             x, y, z_local = (-center).split(1, dim=-1)
             bx, by, bz = basis.unbind(dim=1)
             origin = torch.addcmul(torch.addcmul(x * bx, y, by), z_local, bz)
-        else:
+        elif not fast_projection:
             origin = (-center[:, None, :] @ basis).squeeze(-2)
         scales = scene.scales.to(center).abs().clamp_min(1e-8)
         extent = (
@@ -672,29 +676,63 @@ class SurfaceRayRenderer:
             radii = ((upper - lower).amax(dim=1) / 2).ceil()
             visible = ((center[:, 2] > 0.02) & (upper > 0).all(dim=1)
                        & (lower < center.new_tensor([camera.width, camera.height])).all(dim=1))
+            if getattr(cfg, "fused_rasterizer", False):
+                if not native_cuda or cfg.tile_size != 16 or selected is not None:
+                    raise ValueError("unsupported fused QGS configuration or selection")
+                from ...providers.torch.gaussian.quadric_raster import render_patches
+
+                return render_patches(scene, camera, cfg, origin, center, basis, lower, upper, visible,
+                                      screen, radii)
         footprint = screen
         if mode == "2dgs":
             footprint, radii, bounded = disk_footprint(
                 physical_center if author_disk else center, basis, scales, camera.K, cfg.sigma_extent
             )
             visible = (center[:, 2] > cfg.near) & bounded
+            if getattr(cfg, "fused_rasterizer", False):
+                if not author_disk or not native_cuda or cfg.tile_size != 16 or selected is not None:
+                    raise ValueError("unsupported fused tangent-disk configuration or selection")
+                from ...providers.torch.gaussian.disk_raster import render_disks
+
+                return render_disks(scene, camera, cfg, center, basis, scales, footprint, radii, visible, screen)
             if not author_disk:
                 visible = visible & (center[:, 2] < cfg.far)
         if mode == "gggs":
             view_limit = 0.65 * focal.new_tensor([camera.width, camera.height]) / focal if author_stochastic else None
-            conditional = conditional_gaussians(center, basis, scales, cfg.near,
-                                                training_adjoint=author_stochastic, view_limit=view_limit)
+            if fast_projection:
+                if not getattr(cfg, "fused_rasterizer", False):
+                    raise ValueError("GGGS fused projection requires the fused rasterizer")
+                from ...providers.torch.gaussian.stochastic_raster import project_stochastic
+
+                conditional = project_stochastic(center, quats, scales, rotation, view_limit, cfg.near)
+            else:
+                conditional = conditional_gaussians(center, basis, scales, cfg.near,
+                                                    training_adjoint=author_stochastic, view_limit=view_limit)
             if author_stochastic:
                 radii, tile_min, tile_max = gggs_tile_bounds(
                     screen - 0.5, conditional[1], focal, camera.width, camera.height,
                 )
                 visible = (center[:, 2] > cfg.near) & (tile_min < tile_max).all(-1)
+                if getattr(cfg, "fused_rasterizer", False):
+                    if not native_cuda or cfg.tile_size != 16 or selected is not None:
+                        raise ValueError("unsupported GGGS tile size or selection")
+                    from ...providers.torch.gaussian.stochastic_raster import render_stochastic
+
+                    return render_stochastic(scene, camera, cfg, conditional, tile_min, tile_max,
+                                             visible, screen, radii, geometric)
         if author_solid:
             radii, tile_min, tile_max, visible, solid_footprint = _solid_tile_bounds(
                 center, basis, scales, scene.opacities, screen, focal,
                 camera.width, camera.height, cfg.near,
             )
             solid_matrix, solid_linear, solid_constant = _solid_ray_coefficients(center, basis, scales)
+            if getattr(cfg, "fused_rasterizer", False):
+                if not native_cuda or cfg.tile_size != 16 or selected is not None:
+                    raise ValueError("unsupported SOF selection or tile configuration")
+                from ...providers.torch.gaussian.solid_raster import render_solids
+
+                return render_solids(scene, camera, cfg, solid_matrix, solid_linear, solid_constant,
+                                     tile_min, tile_max, visible, screen, radii, solid_footprint)
         sort_center = center.norm(dim=-1) if author_stochastic else center[:, 2]
         colors = sh_color(scene.sh, scene.means - camera.origin.to(scene.means), degree=scene.sh_degree)
         if author_quadric or author_solid:

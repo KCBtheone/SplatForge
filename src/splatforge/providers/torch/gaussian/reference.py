@@ -82,7 +82,7 @@ def depth_normals(depth, K):
     return normals, valid
 
 
-def sh_color(coefficients, directions, *, degree: int):
+def sh_basis(directions, *, degree: int):
     x, y, z = F.normalize(directions, dim=-1).unbind(-1)
     basis = [torch.full_like(x, 1 / math.sqrt(4 * math.pi))]
     if degree >= 1:
@@ -107,10 +107,12 @@ def sh_color(coefficients, directions, *, degree: int):
             math.sqrt(105 / (16 * math.pi)) * z * (x * x - y * y),
             -math.sqrt(35 / (32 * math.pi)) * x * (x * x - 3 * y * y),
         ]
-    return (
-        0.5
-        + (coefficients[:, : len(basis)] * torch.stack(basis, -1).unsqueeze(-1)).sum(1)
-    ).clamp_min(0)
+    return torch.stack(basis, -1)
+
+
+def sh_color(coefficients, directions, *, degree: int):
+    basis = sh_basis(directions, degree=degree)
+    return (0.5 + (coefficients[:, :basis.size(-1)] * basis.unsqueeze(-1)).sum(1)).clamp_min(0)
 
 
 def sh_ambiguity(coefficients):
