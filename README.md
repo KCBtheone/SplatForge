@@ -206,11 +206,32 @@ depth and normals, or extracted directly from a representation or a
 derived field. The resulting geometry can feed another stage or be exported
 alongside images, maps, and scene representations.
 
-## Explore the code
+## Current state of the framework
 
-Studio includes experimental RaDe-GS, AmbiSuR, AmbiSuR TNT, GOF, MILo,
-PAGaS, 2DGS, SOF, GGGS, SoftGS, mesh-bound SuGaR, QGS, GSDF, VCR-GauS,
-PGSR, and Unbiased Surfel recipes.
+**I've independently implemented more than a dozen Gaussian Splatting methods
+in SplatForge, including custom CUDA kernels.** Studio currently offers 16
+recipes through a common command line for training, checkpoints, evaluation,
+and export.
+
+| Workflow | Methods |
+| --- | --- |
+| Surface reconstruction | 2DGS, QGS, PGSR, Unbiased Surfel, RaDe-GS, AmbiSuR, AmbiSuR TNT, GOF, SOF, GGGS, VCR-GauS, MILo, GSDF |
+| Depth and mesh refinement | PAGaS, SuGaR |
+| Gaussian editing | SoftGS |
+
+The CUDA code covers rasterization, ray compositing, and geometry
+optimization. GOF, MILo, and VCR-GauS have native CUDA training paths. The
+framework also has CUDA implementations for tasks such as pixel-aligned
+splatting in PAGaS and applying control-point edits in SoftGS.
+[CUDA sources](src/splatforge/providers/torch/gaussian/) · [Studio kernels](src/splatforge/studio/native_kernels.cu)
+
+I tested the Studio methods across a mix of scenes and individual objects.
+In direct comparisons, reconstruction results were close to those from the
+official implementations. All 12 methods with comparable reference scores
+met our quality target.
+[Studio guide](docs/studio/PUBLIC_GUIDE.md) · [v0.1.2 release notes](docs/releases/0.1.2.md)
+
+## Explore the code
 
 | Source | Start here |
 | --- | --- |
@@ -224,19 +245,10 @@ PGSR, and Unbiased Surfel recipes.
 | [PGSR and Unbiased Surfel setup](docs/releases/pgsr-preview.md) | COLMAP input, CUDA dependencies and TSDF mesh export |
 | [Tests](tests/) | Operator behavior, gradients, component integration, and synthetic workflows |
 
-RaDe-GS optionally integrates a pinned gsplat port. AmbiSuR and GOF use
-paper-derived Torch operators. AmbiSuR TNT uses an independent Triton renderer
-and scene-specific Tanks and Temples settings.
-
-Studio uses PyTorch and provides its own optional
-[CUDA kernels](src/splatforge/studio/native_kernels.cu) for selected operators in
-PAGaS, 2DGS, QGS, SOF, GGGS, SoftGS (including editing), SuGaR, and GSDF.
-These experimental recipes include per-pixel depth refinement, plane and
-quadratic ray intersections, stochastic transmittance, control-point editing,
-mesh-bound Gaussians and joint neural SDF training. MILo uses Studio's mesh
-renderer and SciPy topology. See the
-[Studio guide](docs/studio/PUBLIC_GUIDE.md)
-and [dependency notes](THIRD_PARTY.md) for the requirements of each recipe.
+RaDe-GS can use a pinned gsplat port, and AmbiSuR TNT uses a Triton renderer
+with scene-specific Tanks and Temples settings. For requirements by recipe,
+see the [Studio guide](docs/studio/PUBLIC_GUIDE.md) and
+[dependency notes](THIRD_PARTY.md).
 
 ## Try an operator
 
