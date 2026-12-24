@@ -211,7 +211,7 @@ alongside images, maps, and scene representations.
 **I've independently implemented more than a dozen Gaussian Splatting methods
 in SplatForge, including custom CUDA kernels.** Studio currently offers 16
 recipes through a common command line for training, checkpoints, evaluation,
-and export.
+and export. All 16 recipes support NVIDIA GPUs.
 
 | Workflow | Methods |
 | --- | --- |
@@ -219,11 +219,16 @@ and export.
 | Depth and mesh refinement | PAGaS, SuGaR |
 | Gaussian editing | SoftGS |
 
-The CUDA code covers rasterization, ray compositing, and geometry
-optimization. GOF, MILo, and VCR-GauS have native CUDA training paths. The
-framework also has CUDA implementations for tasks such as pixel-aligned
-splatting in PAGaS and applying control-point edits in SoftGS.
+I've written CUDA kernels for rasterization and ray compositing in 2DGS,
+QGS, SOF, GGGS, AmbiSuR, GOF, MILo, and VCR-GauS. CUDA also handles ray
+geometry in RaDe-GS, pixel-aligned splatting in PAGaS, Gaussian placement on
+meshes in SuGaR, SDF grid interpolation and gradients in GSDF, and deformation
+in SoftGS.
 [CUDA sources](src/splatforge/providers/torch/gaussian/) · [Studio kernels](src/splatforge/studio/native_kernels.cu)
+
+Unbiased Surfel uses a bundled CUDA extension with gsplat-derived
+rasterization. PGSR renders through gsplat, and AmbiSuR TNT uses a Triton
+renderer.
 
 I tested the Studio methods across a mix of scenes and individual objects.
 In direct comparisons, reconstruction results were close to those from the
@@ -245,9 +250,8 @@ met our quality target.
 | [PGSR and Unbiased Surfel setup](docs/releases/pgsr-preview.md) | COLMAP input, CUDA dependencies and TSDF mesh export |
 | [Tests](tests/) | Operator behavior, gradients, component integration, and synthetic workflows |
 
-RaDe-GS can use a pinned gsplat port, and AmbiSuR TNT uses a Triton renderer
-with scene-specific Tanks and Temples settings. For requirements by recipe,
-see the [Studio guide](docs/studio/PUBLIC_GUIDE.md) and
+RaDe-GS can use a pinned gsplat port. For requirements by recipe, see the
+[Studio guide](docs/studio/PUBLIC_GUIDE.md) and
 [dependency notes](THIRD_PARTY.md).
 
 ## Try an operator
